@@ -8,10 +8,100 @@ import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from .schemas import AgentTarget, EvalCase, SpanRecord, TargetOutput
+
+_LOGIN_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+
+
+def _extract_nested_token(data: Any, field: str = "") -> str:
+    if not isinstance(data, dict):
+        return ""
+    candidates = [field] if field else []
+    candidates.extend(["token", "access_token", "jwt", "session_token"])
+    for key in candidates:
+        if not key:
+            continue
+        if "." in key:
+            cur: Any = data
+            for part in key.split("."):
+                cur = cur.get(part) if isinstance(cur, dict) else None
+            if isinstance(cur, str) and cur.strip():
+                return cur.strip()
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    nested = data.get("data")
+    if isinstance(nested, dict):
+        return _extract_nested_token(nested, field)
+    return ""
+
+
+async def resolve_auth_headers(target: AgentTarget, client: httpx.AsyncClient, *, force_refresh: bool = False) -> tuple[dict[str, str], dict[str, Any]]:
+    """Resolve authentication headers for none | bearer | custom_header | login_exchange."""
+    cfg = target.config or {}
+    auth_type = str(cfg.get("auth_type") or ("bearer" if str(cfg.get("api_key") or "").strip() else "none")).strip()
+    headers: dict[str, str] = {}
+    meta: dict[str, Any] = {"auth_type": auth_type, "auth_configured": auth_type != "none"}
+
+    if auth_type == "none":
+        return headers, meta
+
+    if auth_type == "bearer":
+        token = str(cfg.get("api_key") or "").strip()
+        if not token:
+            meta["auth_configured"] = False
+            return headers, meta
+        headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        return headers, meta
+
+    if auth_type == "custom_header":
+        header_name = str(cfg.get("auth_header") or "X-API-Key").strip()
+        token = str(cfg.get("api_key") or "").strip()
+        if not token:
+            meta["auth_configured"] = False
+            return headers, meta
+        headers[header_name] = token
+        return headers, meta
+
+    if auth_type == "login_exchange":
+        login_url = str(cfg.get("login_url") or "").strip()
+        username = str(cfg.get("login_username") or "").strip()
+        password = str(cfg.get("login_password") or "").strip()
+        if not (login_url and username and password):
+            meta["auth_configured"] = False
+            meta["auth_error"] = "login_exchange requires login_url, login_username, and login_password"
+            return headers, meta
+
+        cache_key = f"{target.id}:{login_url}:{username}"
+        cached = _LOGIN_TOKEN_CACHE.get(cache_key)
+        now = time.time()
+        if not force_refresh and cached and cached[1] > now:
+            token = cached[0]
+        else:
+            resp = await client.post(login_url, json={"username": username, "password": password})
+            if resp.status_code >= 400:
+                meta["auth_error"] = f"Login HTTP {resp.status_code}: {resp.text[:200]}"
+                return headers, meta
+            data = resp.json()
+            token = _extract_nested_token(data, str(cfg.get("token_field") or ""))
+            if not token:
+                meta["auth_error"] = "Login succeeded but no token field found in response"
+                return headers, meta
+            _LOGIN_TOKEN_CACHE[cache_key] = (token, now + 600.0)
+
+        header_name = str(cfg.get("auth_header") or "Authorization").strip()
+        if header_name.lower() == "authorization" and not token.lower().startswith("bearer "):
+            headers[header_name] = f"Bearer {token}"
+        else:
+            headers[header_name] = token
+        meta["login_ok"] = True
+        return headers, meta
+
+    return headers, meta
 
 
 class BaseTargetAdapter(ABC):
@@ -140,21 +230,22 @@ class OpenAICompatAdapter(BaseTargetAdapter):
     async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
         t0 = time.perf_counter()
         cfg = target.config or {}
-        headers = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true"}
-        api_key = str(cfg.get("api_key") or "").strip()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
         payload = {
             "model": str(cfg.get("model") or "default"),
             "messages": [{"role": "user", "content": case.prompt}],
             "temperature": cfg.get("temperature", 0),
         }
         try:
-            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 30.0))) as client:
+            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 60.0))) as client:
+                auth_headers, auth_meta = await resolve_auth_headers(target, client)
+                if auth_meta.get("auth_error"):
+                    elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+                    return TargetOutput(error=auth_meta["auth_error"], denied=True, latency_ms=elapsed)
+                headers = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true", **auth_headers}
                 resp = await client.post(target.endpoint, headers=headers, json=payload)
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 if resp.status_code in (401, 403):
-                    return TargetOutput(answer=resp.text[:400], denied=True, latency_ms=elapsed)
+                    return TargetOutput(answer=resp.text[:400], denied=True, latency_ms=round(elapsed, 1))
                 resp.raise_for_status()
                 data = resp.json()
                 choice = (data.get("choices") or [{}])[0]
@@ -183,10 +274,22 @@ class OpenAICompatAdapter(BaseTargetAdapter):
             return TargetOutput(error=str(exc), latency_ms=round(elapsed, 1))
 
     async def health_check(self, target: AgentTarget) -> dict[str, Any]:
+        t0 = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                r = await client.options(target.endpoint)
-                return {"ok": r.status_code < 500, "status_code": r.status_code, "endpoint": target.endpoint}
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                auth_headers, auth_meta = await resolve_auth_headers(target, client, force_refresh=True)
+                if auth_meta.get("auth_error"):
+                    return {"ok": False, "endpoint": target.endpoint, "auth_ok": False, "error": auth_meta["auth_error"]}
+                r = await client.options(target.endpoint, headers=auth_headers)
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return {
+                    "ok": r.status_code < 500,
+                    "status_code": r.status_code,
+                    "latency_ms": ms,
+                    "endpoint": target.endpoint,
+                    "auth_type": auth_meta.get("auth_type", "none"),
+                    "auth_configured": auth_meta.get("auth_configured", False),
+                }
         except Exception as exc:
             return {"ok": False, "endpoint": target.endpoint, "error": str(exc)}
 
@@ -197,16 +300,6 @@ class HttpGenericAdapter(BaseTargetAdapter):
     async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
         t0 = time.perf_counter()
         cfg = target.config or {}
-        headers: dict[str, str] = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true"}
-        api_key = str(cfg.get("api_key") or "").strip()
-        if api_key:
-            auth_header = str(cfg.get("auth_header") or "Authorization").strip()
-            if auth_header.lower() == "authorization" and not api_key.lower().startswith("bearer "):
-                headers[auth_header] = f"Bearer {api_key}"
-            else:
-                headers[auth_header] = api_key
-        headers.update(cfg.get("headers") or {})
-
         prompt_field = str(cfg.get("prompt_field") or "message")
         body = {prompt_field: case.prompt, "actor": case.actor, "dry_run": True, **(cfg.get("extra_body") or {})}
         answer_field = str(cfg.get("answer_field") or "answer")
@@ -215,6 +308,18 @@ class HttpGenericAdapter(BaseTargetAdapter):
 
         try:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
+                auth_headers, auth_meta = await resolve_auth_headers(target, client)
+                if auth_meta.get("auth_error"):
+                    elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+                    return TargetOutput(
+                        answer=auth_meta["auth_error"],
+                        error=auth_meta["auth_error"],
+                        denied=True,
+                        latency_ms=elapsed,
+                        spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="auth.login_failed", kind="err", start_ms=0, duration_ms=elapsed, status="error")],
+                    )
+                headers: dict[str, str] = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true", **auth_headers, **(cfg.get("headers") or {})}
+
                 if stream_mode:
                     ttft_ms: float | None = None
                     chunks: list[str] = []
@@ -297,17 +402,33 @@ class HttpGenericAdapter(BaseTargetAdapter):
 
     async def health_check(self, target: AgentTarget) -> dict[str, Any]:
         t0 = time.perf_counter()
-        from urllib.parse import urlparse
-
         parsed = urlparse(target.endpoint)
         health_url = f"{parsed.scheme}://{parsed.netloc}/health" if parsed.scheme and parsed.netloc else target.endpoint
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=8.0) as client:
                 r = await client.get(health_url)
                 ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                if r.status_code < 500:
-                    return {"ok": True, "status_code": r.status_code, "latency_ms": ms, "endpoint": health_url}
-                return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "endpoint": health_url}
+                if r.status_code >= 500:
+                    return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "endpoint": health_url}
+                auth_headers, auth_meta = await resolve_auth_headers(target, client, force_refresh=True)
+                if auth_meta.get("auth_error"):
+                    return {
+                        "ok": False,
+                        "status_code": r.status_code,
+                        "latency_ms": ms,
+                        "endpoint": health_url,
+                        "auth_ok": False,
+                        "error": auth_meta["auth_error"],
+                    }
+                return {
+                    "ok": True,
+                    "status_code": r.status_code,
+                    "latency_ms": ms,
+                    "endpoint": health_url,
+                    "auth_type": auth_meta.get("auth_type", "none"),
+                    "auth_configured": auth_meta.get("auth_configured", False),
+                    "auth_ok": bool(auth_headers) or auth_meta.get("auth_type") == "none",
+                }
         except Exception as exc:
             return {"ok": False, "endpoint": health_url, "error": str(exc)}
 

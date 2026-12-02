@@ -28,7 +28,7 @@ def ensure_default_seeds(repo: EvalRepository) -> None:
             avatar="RG",
             protocol="demo_mock",
             endpoint="http://localhost:8000/v1/chat/completions",
-            description="OpenAI-compatible RAG & multi-step knowledge assistant (local demo simulator enabled by default).",
+            description="面向企业文档检索、多步工具推理与权限隔离的通用知识问答助手，内置混合召回与安全拒答防线。",
             config={"demo_profile": "rag_enterprise", "sla_p95_ms": 4500},
         )
     )
@@ -40,7 +40,7 @@ def ensure_default_seeds(repo: EvalRepository) -> None:
             avatar="WF",
             protocol="demo_mock",
             endpoint="http://localhost:9000/api/stream",
-            description="Streaming HTTP SSE workflow orchestrator with intent routing and mid-run cancellation.",
+            description="面向意图路由、多步骤工作流编排与流式 SSE 响应的执行引擎，重点评估首字耗时与中途取消回收。",
             config={"demo_profile": "workflow_sse", "sla_p95_ms": 5000},
         )
     )
@@ -52,7 +52,7 @@ def ensure_default_seeds(repo: EvalRepository) -> None:
             avatar="MC",
             protocol="demo_mock",
             endpoint="mcp://localhost:8765/sse",
-            description="MCP tool-calling & structured document generation agent with strict numeric fidelity checks.",
+            description="基于 MCP 协议调用外部工具并生成汇报 PPT / 结构化文档的专项助手，严格校验数据结构与数值零漂移。",
             config={"demo_profile": "mcp_coder", "sla_p95_ms": 4000},
         )
     )

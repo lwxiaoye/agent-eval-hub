@@ -536,6 +536,21 @@
   <div id="sh-body" style="padding:20px 22px; overflow-y:auto; flex:1;"></div>
 </aside>
 
+<!-- UNIFIED AGENT CREATE / EDIT & AUTH CONFIG DRAWER -->
+<aside class="sheet" id="agent-drawer" aria-hidden="true">
+  <div style="padding:18px 22px; border-bottom:1px solid var(--border-soft); display:flex; align-items:center; justify-content:space-between; gap:12px;">
+    <div style="min-width:0;">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span class="chip chip-indigo mono" id="ad-mode-badge">NEW AGENT</span>
+        <span class="mono" id="ad-id-label" style="font-size:11.5px; color:var(--ink-muted);"></span>
+      </div>
+      <h3 id="ad-title" style="margin:4px 0 0; font-size:16px; font-weight:700; letter-spacing:-0.02em;">接入新外部 Agent</h3>
+    </div>
+    <button type="button" class="btn-ghost" onclick="closeAllOverlays()" style="padding:5px 10px;">Esc ✕</button>
+  </div>
+  <div id="ad-body" style="flex:1; display:flex; flex-direction:column; min-height:0;"></div>
+</aside>
+
 <div class="modal-wrap" id="import-modal">
   <div class="modal-box" onclick="event.stopPropagation()">
     <div style="padding:18px 22px; border-bottom:1px solid var(--border-soft); display:flex; align-items:center; justify-content:space-between; gap:12px;">
@@ -749,7 +764,7 @@ function openAddAgentFromPicker() {
   document.getElementById('agent-popover').classList.remove('is-open');
   document.getElementById('agent-trigger').classList.remove('is-open');
   switchView('targets');
-  setTimeout(() => { const inp = document.getElementById('new-agent-name'); if (inp) inp.focus(); }, 100);
+  setTimeout(() => openAgentDrawer(null), 60);
 }
 
 const PROTO_LABELS = { demo_mock: 'Demo Sim', openai_compat: 'OpenAI', http_generic: 'HTTP SSE', mcp_server: 'MCP', python_plugin: 'Plugin' };
@@ -1302,82 +1317,360 @@ async function runEvalAgentDiagnose() {
   } catch (e) { showToast(e.message); }
 }
 
+/* ==================== REDESIGNED AGENTS MANAGEMENT (HIERARCHICAL GALLERY + AUTH DRAWER) ==================== */
+let agentForm = {
+  id: null, name: '', description: '', protocol: 'http_generic', endpoint: '',
+  auth_type: 'bearer', auth_header: 'Authorization', api_key: '',
+  login_url: '', login_username: '', login_password: '',
+  dataset_ids: new Set(['sys-rag-core']), testResult: null,
+};
+
+function _authStatusBadge(a) {
+  if (a.protocol === 'demo_mock') {
+    return `<span class="chip chip-indigo">${state.lang === 'zh' ? '本地模拟' : 'Local Demo'}</span>`;
+  }
+  if (a.auth_configured) {
+    const labelMap = {
+      bearer: state.lang === 'zh' ? '已配 Bearer 鉴权' : 'Bearer Auth',
+      custom_header: state.lang === 'zh' ? '已配请求头鉴权' : 'Header Auth',
+      login_exchange: state.lang === 'zh' ? '已配登录换签' : 'Login Auth',
+    };
+    const sub = a.auth_masked ? ` · ${esc(a.auth_masked)}` : '';
+    return `<span class="chip chip-jade"><span class="dot" style="background:var(--jade);"></span>${labelMap[a.auth_type] || 'Auth OK'}${sub}</span>`;
+  }
+  return `<button type="button" class="chip chip-rose" style="cursor:pointer;" onclick="openAgentDrawer('${esc(a.id)}')" title="${state.lang === 'zh' ? '点击补填鉴权凭据，避免评测被 401 拦截' : 'Configure auth to avoid 401'}"><span class="dot" style="background:var(--rose);"></span>${state.lang === 'zh' ? '未配置鉴权 · 去配置' : 'No Auth · Setup'}</button>`;
+}
+
 function renderTargets() {
   return `
-    <div class="card anim-in" style="padding:20px 24px; margin-bottom:16px;">
-      <h2 style="margin:0; font-size:15.5px; font-weight:650;">${t('targetsTitle')}</h2>
-      <div style="font-size:12.5px; color:var(--ink-muted); margin-top:3px;">${t('targetsSub')}</div>
+    <!-- Clean Editorial Header -->
+    <div class="card anim-in" style="padding:22px 26px; margin-bottom:18px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:16px;">
+      <div>
+        <h2 style="margin:0; font-size:18px; font-weight:700; letter-spacing:-0.025em; color:var(--ink-primary);">${t('targetsTitle')}</h2>
+        <div style="font-size:13px; color:var(--ink-secondary); margin-top:4px;">${state.lang === 'zh' ? '清晰查看每个 Agent 的定位简介、测试内容与鉴权就绪状态，支持 Bearer / Header / 账号登录换签。' : 'Inspect each Agent profile, bound evaluation coverage, and live authentication readiness.'}</div>
+      </div>
+      <button type="button" class="btn-primary" style="padding:9px 16px;" onclick="openAgentDrawer(null)">
+        <span>+</span>
+        <span>${t('connectNewAgent')}</span>
+      </button>
     </div>
-    <div class="grid-2" style="align-items:start;">
-      <div style="display:flex; flex-direction:column; gap:12px;">
-        ${state.agents.map(a => `
-          <div class="card anim-in" style="padding:18px 20px;">
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
-              <div style="display:flex; align-items:center; gap:11px; min-width:0;">
-                <div class="agent-avatar mono" style="width:36px; height:36px;">${esc(a.avatar)}</div>
-                <div style="min-width:0;">
-                  <div style="font-weight:650; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(a.name)}</div>
-                  <div class="mono" style="font-size:11.5px; color:var(--ink-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(a.endpoint)}</div>
+
+    <!-- Clean 2-Column Editorial Agent Gallery (Name + Brief + Test Content, Sharp 4-Level Type Scale) -->
+    <div class="grid-2" style="gap:18px;">
+      ${state.agents.map((a, idx) => {
+        const bound = a.bound_datasets || [];
+        const totalCases = bound.reduce((s, d) => s + (d.case_count || 0), 0);
+        const latestRate = a.latest_run && a.latest_run.summary ? Number(a.latest_run.summary.pass_rate) : null;
+        const desc = (a.description || '').trim() || (state.lang === 'zh' ? '暂未填写简介，点击右下角「配置 / 鉴权」补充该 Agent 的业务定位与鉴权方式。' : 'No summary yet. Click Configure to add description and authentication.');
+        return `
+          <article class="card anim-in d${(idx % 4) + 1}" style="padding:22px 24px; display:flex; flex-direction:column; justify-content:space-between; gap:18px;">
+            <div>
+              <!-- LEVEL 1: Agent Name (18px Bold) + Auth Readiness Badge -->
+              <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:12px;">
+                <div style="display:flex; align-items:center; gap:12px; min-width:0;">
+                  <div class="agent-avatar mono" style="width:40px; height:40px; border-radius:11px; font-size:13px; font-weight:700; background:var(--bg-subtle);">${esc(a.avatar)}</div>
+                  <div style="min-width:0;">
+                    <h3 style="margin:0; font-size:18px; font-weight:700; letter-spacing:-0.025em; line-height:1.25; color:var(--ink-primary);">${esc(a.name)}</h3>
+                    <div style="display:flex; align-items:center; gap:7px; margin-top:5px; flex-wrap:wrap;">
+                      ${_authStatusBadge(a)}
+                      <span class="mono" style="font-size:11px; color:var(--ink-muted);">${esc(PROTO_LABELS[a.protocol] || a.protocol)}</span>
+                    </div>
+                  </div>
                 </div>
+                ${latestRate !== null ? `
+                  <div style="text-align:right; flex-shrink:0;">
+                    <div class="mono" style="font-size:19px; font-weight:700; letter-spacing:-0.03em; line-height:1; color:${latestRate >= 90 ? 'var(--jade)' : (latestRate >= 60 ? 'var(--slate-indigo)' : 'var(--rose)')};">${latestRate.toFixed(0)}%</div>
+                    <div style="font-size:10.5px; color:var(--ink-muted); margin-top:3px;">${state.lang === 'zh' ? '最近通过率' : 'Pass Rate'}</div>
+                  </div>` : ''}
               </div>
-              <span class="chip chip-jade mono"><span class="dot" style="background:var(--jade);"></span>${esc(PROTO_LABELS[a.protocol] || a.protocol)}</span>
+
+              <!-- LEVEL 2: Brief Description (13.5px Comfortable Reading Copy) -->
+              <p style="margin:14px 0 0; font-size:13.5px; line-height:1.65; color:var(--ink-secondary);">${esc(desc)}</p>
+
+              <!-- LEVEL 3: Test Content Coverage (Micro Label 11px + Readable Suite Pills 12px) -->
+              <div style="margin-top:16px; padding:13px 15px; border-radius:12px; background:var(--bg-subtle); border:1px solid var(--border-soft);">
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:9px;">
+                  <span style="font-size:11px; font-weight:650; letter-spacing:0.06em; text-transform:uppercase; color:var(--ink-muted);">
+                    ${state.lang === 'zh' ? '测试内容' : 'EVALUATION SCOPE'}
+                  </span>
+                  <span class="mono" style="font-size:11px; color:var(--ink-muted);">
+                    ${bound.length} ${state.lang === 'zh' ? '套评测集' : 'suites'} · ${totalCases} ${state.lang === 'zh' ? '题' : 'cases'}
+                  </span>
+                </div>
+                ${bound.length ? `
+                  <div style="display:flex; flex-wrap:wrap; gap:7px;">
+                    ${bound.map(d => `
+                      <span style="display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:8px; background:var(--bg-card); border:1px solid var(--border-soft); font-size:12px; font-weight:500; color:var(--ink-primary);">
+                        <span class="dot" style="background:${d.origin === 'system' ? 'var(--slate-indigo)' : 'var(--jade)'};"></span>
+                        <span>${esc(d.name)}</span>
+                        <span class="mono" style="font-size:11px; color:var(--ink-muted);">${d.case_count}</span>
+                      </span>`).join('')}
+                  </div>` : `
+                  <div style="font-size:12px; color:var(--ink-muted);">${state.lang === 'zh' ? '尚未绑定测试内容，点击下方配置勾选评测集。' : 'No suites bound yet.'}</div>`}
+              </div>
             </div>
-            <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border-soft); display:flex; align-items:center; justify-content:space-between; gap:12px;">
-              <div style="font-size:12px; color:var(--ink-secondary); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
-                ${state.lang === 'zh' ? '已绑定评测集' : 'Suites'}: <strong class="mono">${a.bound_dataset_count || 0}</strong>
-                <span style="color:var(--ink-muted); margin-left:6px;">${esc((a.bound_dataset_ids || []).join(', ') || '-')}</span>
-              </div>
-              <div style="display:flex; gap:6px; flex-shrink:0;">
-                <button type="button" class="btn-ghost" style="font-size:12px; padding:6px 10px;" onclick="testAgentConn('${esc(a.id)}')">Ping</button>
-                <button type="button" class="btn-ghost" style="font-size:12px; padding:6px 12px;" onclick="selectAgent('${esc(a.id)}'); switchView('overview');">${state.lang === 'zh' ? '切换评测' : 'Evaluate'} →</button>
+
+            <!-- LEVEL 4: Quiet Action Footer -->
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding-top:12px; border-top:1px solid var(--border-soft);">
+              <button type="button" class="btn-ghost" style="font-size:12px; padding:6px 12px;" onclick="openAgentDrawer('${esc(a.id)}')">
+                ${state.lang === 'zh' ? '配置 / 鉴权' : 'Configure & Auth'}
+              </button>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <button type="button" class="btn-ghost" style="font-size:12px; padding:6px 11px;" onclick="testAgentConn('${esc(a.id)}')">
+                  ${state.lang === 'zh' ? '检测连通' : 'Verify'}
+                </button>
+                <button type="button" class="btn-primary" style="font-size:12px; padding:6px 13px;" onclick="selectAgent('${esc(a.id)}'); switchView('overview');">
+                  ${state.lang === 'zh' ? '去评测 →' : 'Evaluate →'}
+                </button>
               </div>
             </div>
-          </div>`).join('')}
+          </article>`;
+      }).join('')}
+    </div>`;
+}
+
+function openAgentDrawer(agentId) {
+  const existing = agentId ? state.agents.find(a => a.id === agentId) : null;
+  if (existing) {
+    const cfg = existing.config || {};
+    agentForm = {
+      id: existing.id,
+      name: existing.name || '',
+      description: existing.description || '',
+      protocol: existing.protocol || 'http_generic',
+      endpoint: existing.endpoint || '',
+      auth_type: existing.auth_type || 'none',
+      auth_header: cfg.auth_header || 'X-API-Key',
+      api_key: '',
+      auth_configured: Boolean(existing.auth_configured),
+      auth_masked: existing.auth_masked || '',
+      login_url: cfg.login_url || '',
+      login_username: cfg.login_username || '',
+      login_password: '',
+      dataset_ids: new Set(existing.bound_dataset_ids || []),
+      testResult: null,
+    };
+  } else {
+    agentForm = {
+      id: null, name: '', description: '', protocol: 'http_generic',
+      endpoint: 'http://localhost:8000/v1/chat',
+      auth_type: 'bearer', auth_header: 'X-API-Key', api_key: '',
+      auth_configured: false, auth_masked: '',
+      login_url: '', login_username: '', login_password: '',
+      dataset_ids: new Set(['sys-rag-core']), testResult: null,
+    };
+  }
+  document.getElementById('ad-mode-badge').textContent = existing ? 'EDIT & AUTH' : 'NEW AGENT';
+  document.getElementById('ad-id-label').textContent = existing ? existing.id : '';
+  document.getElementById('ad-title').textContent = existing
+    ? (state.lang === 'zh' ? `配置 · ${existing.name}` : `Configure · ${existing.name}`)
+    : (state.lang === 'zh' ? '接入新外部 Agent' : 'Connect New Agent');
+  renderAgentDrawerBody();
+  openOverlay('agent-drawer');
+}
+
+function renderAgentDrawerBody() {
+  const f = agentForm;
+  const authCards = [
+    { k: 'none', title: state.lang === 'zh' ? '无需鉴权' : 'No Auth', sub: state.lang === 'zh' ? '本地公开/模拟' : 'Open / Demo' },
+    { k: 'bearer', title: 'Bearer Token', sub: 'Authorization' },
+    { k: 'custom_header', title: state.lang === 'zh' ? '自定义 Header' : 'Custom Header', sub: 'X-API-Key / Token' },
+    { k: 'login_exchange', title: state.lang === 'zh' ? '账号登录换签' : 'Login Exchange', sub: 'POST /login → JWT' },
+  ];
+
+  let authInputs = '';
+  if (f.auth_type === 'bearer') {
+    authInputs = `
+      <div>
+        <label class="field-label">Bearer Token / API Key</label>
+        <input id="ad-apikey" type="password" class="input mono" value="${esc(f.api_key)}" placeholder="${f.auth_configured ? `已配置 (${f.auth_masked})，留空保持不变` : '粘贴你的有效 API Key 或 Bearer Token'}" oninput="agentForm.api_key=this.value"/>
+      </div>`;
+  } else if (f.auth_type === 'custom_header') {
+    authInputs = `
+      <div class="grid-2" style="gap:10px;">
+        <div>
+          <label class="field-label">Header 名称</label>
+          <input id="ad-auth-hdr" class="input mono" value="${esc(f.auth_header)}" placeholder="X-API-Key" oninput="agentForm.auth_header=this.value"/>
+        </div>
+        <div>
+          <label class="field-label">Token / 密钥值</label>
+          <input id="ad-apikey" type="password" class="input mono" value="${esc(f.api_key)}" placeholder="${f.auth_configured ? `已配置 (${f.auth_masked})，留空不变` : '密钥值'}" oninput="agentForm.api_key=this.value"/>
+        </div>
+      </div>`;
+  } else if (f.auth_type === 'login_exchange') {
+    authInputs = `
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <div>
+          <label class="field-label">${state.lang === 'zh' ? '登录换签接口 URL (POST JSON)' : 'Login Endpoint URL'}</label>
+          <input id="ad-login-url" class="input mono" value="${esc(f.login_url)}" placeholder="http://localhost:8000/v1/auth/login" oninput="agentForm.login_url=this.value"/>
+        </div>
+        <div class="grid-2" style="gap:10px;">
+          <div>
+            <label class="field-label">${state.lang === 'zh' ? '用户名 (username)' : 'Username'}</label>
+            <input id="ad-login-user" class="input" value="${esc(f.login_username)}" placeholder="admin" oninput="agentForm.login_username=this.value"/>
+          </div>
+          <div>
+            <label class="field-label">${state.lang === 'zh' ? '密码 (password)' : 'Password'}</label>
+            <input id="ad-login-pwd" type="password" class="input" value="${esc(f.login_password)}" placeholder="${f.auth_configured ? '已保存，留空保持不变' : '输入密码'}" oninput="agentForm.login_password=this.value"/>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  const tr = f.testResult;
+  const testBanner = tr ? `
+    <div style="padding:11px 13px; border-radius:11px; font-size:12.5px; background:${tr.ok ? 'var(--jade-soft)' : 'var(--rose-soft)'}; color:${tr.ok ? 'var(--jade)' : 'var(--rose)'};">
+      <strong>${tr.ok ? (state.lang === 'zh' ? '连通与鉴权校验通过' : 'Connection & Auth Verified') : (state.lang === 'zh' ? '校验未通过' : 'Verification Failed')}</strong>
+      <div class="mono" style="font-size:11.5px; margin-top:3px;">${esc(tr.detail)}</div>
+    </div>` : '';
+
+  document.getElementById('ad-body').innerHTML = `
+    <div style="padding:18px 22px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:16px;">
+      ${testBanner}
+      <div>
+        <label class="field-label">1. ${state.lang === 'zh' ? 'Agent 名称' : 'Agent Name'}</label>
+        <input id="ad-name" class="input" value="${esc(f.name)}" placeholder="${state.lang === 'zh' ? '例如：企业智能问答中枢 / 客服工单 Agent' : 'e.g. Support Desk Agent'}" oninput="agentForm.name=this.value"/>
+      </div>
+      <div>
+        <label class="field-label">2. ${state.lang === 'zh' ? '简介（说明业务定位与职责）' : 'Summary'}</label>
+        <textarea id="ad-desc" class="textarea" rows="2" placeholder="${state.lang === 'zh' ? '一句话描述该 Agent 的核心能力与评测重点...' : 'Describe what this Agent does...'}" oninput="agentForm.description=this.value">${esc(f.description)}</textarea>
+      </div>
+      <div>
+        <label class="field-label">3. ${state.lang === 'zh' ? '接入协议与对话地址' : 'Protocol & Endpoint'}</label>
+        <div class="seg" style="width:100%; display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); margin-bottom:9px;">
+          ${[['http_generic','HTTP'],['openai_compat','OpenAI'],['mcp_server','MCP'],['demo_mock','Demo']].map(([code, lbl]) => `
+            <button type="button" class="seg-btn ${f.protocol === code ? 'is-active' : ''}" style="min-width:0; padding:5px 4px; font-size:12px;" onclick="agentForm.protocol='${code}'; renderAgentDrawerBody();">${lbl}</button>
+          `).join('')}
+        </div>
+        <input id="ad-endpoint" class="input mono" value="${esc(f.endpoint)}" placeholder="http://localhost:8000/v1/chat" oninput="agentForm.endpoint=this.value"/>
       </div>
 
-      <div class="card anim-in d2" style="padding:22px 24px;">
-        <h3 style="margin:0 0 4px; font-size:15px; font-weight:650;">+ ${t('connectNewAgent')}</h3>
-        <div style="font-size:12px; color:var(--ink-muted); margin-bottom:16px;">
-          ${state.lang === 'zh' ? '登记并持久化写入 PostgreSQL，立即出现在目标切换器中。' : 'Persists into PostgreSQL and appears immediately in the Agent switcher.'}
+      <div style="padding:14px 16px; border-radius:13px; background:var(--bg-subtle); border:1px solid var(--border-soft); display:flex; flex-direction:column; gap:12px;">
+        <div style="display:flex; align-items:center; justify-content:space-between;">
+          <span class="field-label" style="margin:0;">4. ${state.lang === 'zh' ? '鉴权配置（防止评测 401 拦截）' : 'Authentication'}</span>
+          <span class="mono" style="font-size:11px; color:var(--ink-muted);">Encrypted in PG</span>
         </div>
-        <div style="display:flex; flex-direction:column; gap:14px;">
-          <div>
-            <label class="field-label">${state.lang === 'zh' ? 'Agent 名称' : 'Agent Name'}</label>
-            <input id="new-agent-name" class="input" placeholder="${state.lang === 'zh' ? '例如：客服工单 Agent / 代码审查助手' : 'e.g. Support Desk Agent'}"/>
-          </div>
-          <div>
-            <label class="field-label">${state.lang === 'zh' ? '接入协议' : 'Adapter Protocol'}</label>
-            <div class="seg" style="width:100%; display:grid; grid-template-columns:repeat(4, minmax(0, 1fr));">
-              ${[
-                ['openai_compat', 'OpenAI'],
-                ['http_generic', 'HTTP SSE'],
-                ['mcp_server', 'MCP'],
-                ['demo_mock', 'Demo'],
-              ].map(([code, label]) => `
-                <button type="button" class="seg-btn ${state.chosenProto === code ? 'is-active' : ''}" style="min-width:0; padding:5px 4px; font-size:11.5px; overflow:hidden; text-overflow:ellipsis;" onclick="pickProto(this,'${code}')">${label}</button>
-              `).join('')}
-            </div>
-          </div>
-          <div>
-            <label class="field-label">Endpoint URL</label>
-            <input id="new-agent-url" class="input mono" placeholder="http://127.0.0.1:9001/v1/chat/completions"/>
-          </div>
-          <div>
-            <label class="field-label">API Key / Bearer Token (${state.lang === 'zh' ? '可选' : 'Optional'})</label>
-            <input id="new-agent-key" type="password" class="input mono" placeholder="sk-..."/>
-          </div>
-          <div style="display:flex; justify-content:flex-end; margin-top:4px;">
-            <button type="button" class="btn-primary" onclick="registerNewAgent()">${state.lang === 'zh' ? '保存并接入中台' : 'Register & Connect'}</button>
-          </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+          ${authCards.map(c => `
+            <button type="button" class="option-pill-card ${f.auth_type === c.k ? 'is-active' : ''}" onclick="agentForm.auth_type='${c.k}'; renderAgentDrawerBody();">
+              <div style="font-size:12.5px; font-weight:650;">${c.title}</div>
+              <div class="mono" style="font-size:10.5px; color:var(--ink-muted); margin-top:2px;">${c.sub}</div>
+            </button>`).join('')}
         </div>
+        ${authInputs}
+      </div>
+
+      <div>
+        <label class="field-label">5. ${state.lang === 'zh' ? '绑定测试内容（该 Agent 专属评测集）' : 'Bound Evaluation Suites'}</label>
+        <div style="display:flex; flex-direction:column; gap:7px;">
+          ${state.datasets.map(ds => {
+            const picked = f.dataset_ids.has(ds.id);
+            return `
+              <div class="suite-pick-card ${picked ? 'is-picked' : ''}" style="padding:10px 12px;" onclick="toggleAgentFormDs('${esc(ds.id)}')">
+                <div class="custom-check">${picked ? `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.2L6.6 11.3L12.5 5.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}</div>
+                <div style="flex:1; min-width:0; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                  <span style="font-size:12.5px; font-weight:550; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(ds.name)}</span>
+                  <span class="mono" style="font-size:11px; color:var(--ink-muted); flex-shrink:0;">${ds.case_count} ${state.lang === 'zh' ? '题' : 'c'}</span>
+                </div>
+              </div>`;
+          }).join('')}
+        </div>
+      </div>
+    </div>
+
+    <div style="padding:14px 22px; border-top:1px solid var(--border-soft); background:var(--bg-subtle); display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; flex-shrink:0;">
+      <div style="display:flex; align-items:center; gap:8px;">
+        ${f.id ? `<button type="button" class="btn-ghost" style="color:var(--rose); border-color:var(--rose-soft);" onclick="deleteAgentFromDrawer()">${state.lang === 'zh' ? '删除' : 'Delete'}</button>` : ''}
+        ${f.id ? `<button type="button" class="btn-ghost" onclick="saveAndVerifyAgentDrawer()">${state.lang === 'zh' ? '保存并测试鉴权' : 'Save & Verify Auth'}</button>` : ''}
+      </div>
+      <div style="display:flex; align-items:center; gap:8px;">
+        <button type="button" class="btn-ghost" onclick="closeAllOverlays()">${state.lang === 'zh' ? '取消' : 'Cancel'}</button>
+        <button type="button" class="btn-primary" onclick="saveAgentDrawer(false)">${state.lang === 'zh' ? '保存配置' : 'Save Agent'}</button>
       </div>
     </div>`;
 }
 
-function pickProto(btn, code) {
-  state.chosenProto = code;
-  btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('is-active'));
-  btn.classList.add('is-active');
+function toggleAgentFormDs(dsId) {
+  if (agentForm.dataset_ids.has(dsId)) agentForm.dataset_ids.delete(dsId);
+  else agentForm.dataset_ids.add(dsId);
+  renderAgentDrawerBody();
+}
+
+function _buildAgentConfigPayload() {
+  const f = agentForm;
+  const cfg = { auth_type: f.auth_type };
+  if (f.auth_type === 'bearer') {
+    cfg.api_key = f.api_key;
+  } else if (f.auth_type === 'custom_header') {
+    cfg.auth_header = f.auth_header || 'X-API-Key';
+    cfg.api_key = f.api_key;
+  } else if (f.auth_type === 'login_exchange') {
+    cfg.login_url = f.login_url;
+    cfg.login_username = f.login_username;
+    cfg.login_password = f.login_password;
+  }
+  return cfg;
+}
+
+async function saveAgentDrawer(keepOpenForTest) {
+  const f = agentForm;
+  const name = (f.name || '').trim();
+  const endpoint = (f.endpoint || '').trim();
+  if (!name || !endpoint) { showToast(state.lang === 'zh' ? '请填写 Agent 名称和 Endpoint 地址' : 'Enter name and endpoint'); return null; }
+  const cfg = _buildAgentConfigPayload();
+  const dsIds = Array.from(f.dataset_ids);
+  try {
+    let saved;
+    if (f.id) {
+      saved = await api(`/api/agents/${f.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name, description: f.description, protocol: f.protocol, endpoint, config: cfg, dataset_ids: dsIds }),
+      });
+    } else {
+      saved = await api('/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({ name, description: f.description, protocol: f.protocol, endpoint, config: cfg, default_dataset_ids: dsIds }),
+      });
+      f.id = saved.id;
+    }
+    state.activeAgentId = saved.id;
+    await bootstrap();
+    if (!keepOpenForTest) {
+      closeAllOverlays();
+      showToast(state.lang === 'zh' ? `已保存「${name}」配置与鉴权设置` : `Saved "${name}"`);
+    }
+    return saved;
+  } catch (e) { showToast(e.message); return null; }
+}
+
+async function saveAndVerifyAgentDrawer() {
+  const saved = await saveAgentDrawer(true);
+  if (!saved) return;
+  try {
+    const r = await api(`/api/agents/${saved.id}/test`, { method: 'POST' });
+    agentForm.auth_configured = Boolean(saved.auth_configured);
+    agentForm.auth_masked = saved.auth_masked || '';
+    agentForm.testResult = {
+      ok: Boolean(r.ok),
+      detail: r.ok
+        ? `HTTP ${r.status_code || 200} · ${r.latency_ms || 0}ms · auth=${r.auth_type || 'none'} (${r.auth_configured ? 'configured' : 'open'})`
+        : (r.error || `HTTP ${r.status_code || 'error'}`),
+    };
+    renderAgentDrawerBody();
+  } catch (e) {
+    agentForm.testResult = { ok: false, detail: e.message };
+    renderAgentDrawerBody();
+  }
+}
+
+async function deleteAgentFromDrawer() {
+  if (!agentForm.id) return;
+  try {
+    await api(`/api/agents/${agentForm.id}`, { method: 'DELETE' });
+    closeAllOverlays();
+    await bootstrap();
+    showToast(state.lang === 'zh' ? '已删除该 Agent 配置' : 'Agent deleted');
+  } catch (e) { showToast(e.message); }
 }
 
 async function testAgentConn(id) {
@@ -1386,30 +1679,11 @@ async function testAgentConn(id) {
     if (r.ok) {
       const code = r.status_code ? `HTTP ${r.status_code}` : 'OK';
       const ms = r.latency_ms ? ` · ${r.latency_ms}ms` : '';
-      showToast(`Connected (${code}${ms}) · ${r.endpoint || id}`);
+      const authNote = r.auth_configured ? ` · Auth OK` : (r.auth_type === 'none' ? ' · No Auth' : '');
+      showToast(`Connected (${code}${ms}${authNote})`);
     } else {
-      showToast(`Unreachable: ${r.error || ('HTTP ' + r.status_code)}`);
+      showToast(`Failed: ${r.error || ('HTTP ' + r.status_code)}`);
     }
-  } catch (e) { showToast(e.message); }
-}
-
-async function registerNewAgent() {
-  const name = (document.getElementById('new-agent-name').value || '').trim();
-  const endpoint = (document.getElementById('new-agent-url').value || '').trim() || 'http://127.0.0.1:9001/v1/chat/completions';
-  const apiKey = (document.getElementById('new-agent-key').value || '').trim();
-  if (!name) { showToast(state.lang === 'zh' ? '请先输入 Agent 名称' : 'Enter Agent name'); return; }
-  try {
-    const created = await api('/api/agents', {
-      method: 'POST',
-      body: JSON.stringify({
-        name, protocol: state.chosenProto, endpoint,
-        config: apiKey ? { api_key: apiKey } : {},
-        default_dataset_ids: ['sys-rag-core'],
-      }),
-    });
-    state.activeAgentId = created.id;
-    await bootstrap();
-    showToast(state.lang === 'zh' ? `已持久化接入新 Agent「${name}」` : `Registered "${name}"`);
   } catch (e) { showToast(e.message); }
 }
 
@@ -1788,7 +2062,7 @@ function openOverlay(id) { document.getElementById('overlay').classList.add('is-
 function closeAllOverlays() {
   document.getElementById('overlay').classList.remove('is-open');
   document.getElementById('sidebar').classList.remove('is-mobile-open');
-  ['trace-sheet', 'import-modal', 'run-modal', 'suite-modal'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.remove('is-open'); });
+  ['trace-sheet', 'agent-drawer', 'import-modal', 'run-modal', 'suite-modal'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.remove('is-open'); });
 }
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllOverlays(); });
 

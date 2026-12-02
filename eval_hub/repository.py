@@ -21,6 +21,7 @@ from .db import (
 from .schemas import (
     AgentTarget,
     AgentTargetCreate,
+    AgentTargetUpdate,
     DatasetCreate,
     DatasetInfo,
     EvalCase,
@@ -100,6 +101,55 @@ class EvalRepository:
                     )
                     if exists is None:
                         s.add(DatasetBindingRow(dataset_id=ds_id, agent_id=agent_id))
+            s.commit()
+            s.refresh(row)
+            return self._to_agent(row)
+
+    def update_agent(self, agent_id: str, payload: AgentTargetUpdate) -> AgentTarget | None:
+        with self.db.session() as s:
+            row = s.get(AgentTargetRow, agent_id)
+            if row is None:
+                return None
+            if payload.name is not None:
+                row.name = payload.name.strip()
+                if payload.short_name is None:
+                    row.short_name = row.name[:16]
+            if payload.short_name is not None:
+                row.short_name = payload.short_name.strip()
+            if payload.avatar is not None:
+                row.avatar = payload.avatar.strip()[:4]
+            if payload.protocol is not None:
+                row.protocol = payload.protocol
+            if payload.endpoint is not None:
+                row.endpoint = payload.endpoint.strip()
+            if payload.description is not None:
+                row.description = payload.description.strip()
+            if payload.config is not None:
+                merged = dict(row.config or {})
+                incoming = dict(payload.config)
+                # Preserve existing secret fields when caller leaves them blank during edit
+                for secret_key in ("api_key", "login_password"):
+                    if secret_key in incoming and not str(incoming[secret_key] or "").strip():
+                        if incoming.get("auth_type") == "none":
+                            merged.pop(secret_key, None)
+                        incoming.pop(secret_key, None)
+                merged.update(incoming)
+                if merged.get("auth_type") == "none":
+                    merged.pop("api_key", None)
+                    merged.pop("login_password", None)
+                row.config = merged
+
+            if payload.dataset_ids is not None:
+                existing_rows = s.scalars(
+                    select(DatasetBindingRow).where(DatasetBindingRow.agent_id == agent_id)
+                ).all()
+                for b in existing_rows:
+                    s.delete(b)
+                s.flush()
+                for ds_id in dict.fromkeys(payload.dataset_ids):
+                    if s.get(DatasetRow, ds_id) is not None:
+                        s.add(DatasetBindingRow(dataset_id=ds_id, agent_id=agent_id))
+
             s.commit()
             s.refresh(row)
             return self._to_agent(row)

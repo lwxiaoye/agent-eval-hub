@@ -31,11 +31,12 @@ def test_full_platform_workflow(tmp_path: Path):
         assert len(system_suites) >= 4
         assert all(len(d["cases"]) > 0 for d in system_suites)
 
-        # 3. Register a new external Agent dynamically
+        # 3. Register a new external Agent dynamically & update its Auth via PATCH
         created_agent = client.post(
             "/api/agents",
             json={
                 "name": "Support Desk Agent",
+                "description": "Customer support automation assistant",
                 "protocol": "demo_mock",
                 "endpoint": "http://localhost:9100/v1/chat",
                 "default_dataset_ids": ["sys-rag-core"],
@@ -43,6 +44,19 @@ def test_full_platform_workflow(tmp_path: Path):
         )
         assert created_agent.status_code == 200
         new_agent_id = created_agent.json()["id"]
+
+        patched = client.patch(
+            f"/api/agents/{new_agent_id}",
+            json={
+                "description": "Updated support assistant with Bearer Auth",
+                "config": {"auth_type": "bearer", "api_key": "sk-secret-9876"},
+            },
+        )
+        assert patched.status_code == 200
+        p_json = patched.json()
+        assert p_json["auth_configured"] is True
+        assert p_json["auth_masked"] == "••••9876"
+        assert "api_key" not in p_json["config"]
 
         # 4. Import a Custom JSON Dataset & bind to the new Agent
         imp = client.post(

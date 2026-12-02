@@ -42,6 +42,17 @@ class AgentTargetCreate(BaseModel):
     default_dataset_ids: list[str] = Field(default_factory=list)
 
 
+class AgentTargetUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    short_name: str | None = None
+    avatar: str | None = None
+    protocol: ProtocolType | None = None
+    endpoint: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = None
+    config: dict[str, Any] | None = None
+    dataset_ids: list[str] | None = None
+
+
 class AgentTarget(BaseModel):
     id: str
     name: str

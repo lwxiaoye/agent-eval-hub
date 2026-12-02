@@ -18,6 +18,7 @@ from .repository import EvalRepository
 from .runner import EvalRunner
 from .schemas import (
     AgentTargetCreate,
+    AgentTargetUpdate,
     DatasetCreate,
     EvalAgentGenerateRequest,
     EvalRunCreate,
@@ -109,6 +110,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "version": "0.1.0",
         }
 
+    def _mask_agent(a) -> dict[str, Any]:
+        cfg = dict(a.config or {})
+        raw_key = str(cfg.get("api_key") or "").strip()
+        raw_pwd = str(cfg.get("login_password") or "").strip()
+        auth_type = str(cfg.get("auth_type") or ("bearer" if raw_key else "none")).strip()
+        auth_configured = (
+            (auth_type in ("bearer", "custom_header") and bool(raw_key))
+            or (auth_type == "login_exchange" and bool(cfg.get("login_url") and cfg.get("login_username") and raw_pwd))
+        )
+        auth_masked = ""
+        if auth_type in ("bearer", "custom_header") and raw_key:
+            auth_masked = f"••••{raw_key[-4:]}" if len(raw_key) >= 4 else "••••"
+        elif auth_type == "login_exchange" and cfg.get("login_username"):
+            auth_masked = str(cfg.get("login_username"))
+
+        safe_cfg = {k: v for k, v in cfg.items() if k not in ("api_key", "login_password")}
+        d = a.model_dump(mode="json")
+        d["config"] = safe_cfg
+        d["auth_type"] = auth_type
+        d["auth_configured"] = auth_configured
+        d["auth_masked"] = auth_masked
+        return d
+
     # ------------------------- Agents Registry -------------------------
     @app.get("/api/agents", dependencies=[Depends(require_admin)])
     async def list_agents():
@@ -120,9 +144,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bound_ds = repo.list_datasets(agent_id=a.id, include_cases=False)
             out.append(
                 {
-                    **a.model_dump(mode="json"),
+                    **_mask_agent(a),
                     "bound_dataset_count": len(bound_ds),
                     "bound_dataset_ids": [d.id for d in bound_ds],
+                    "bound_datasets": [
+                        {"id": d.id, "name": d.name, "case_count": d.case_count, "origin": d.origin}
+                        for d in bound_ds
+                    ],
                     "latest_run": latest.model_dump(mode="json") if latest else None,
                     "recent_runs": [r.model_dump(mode="json") for r in reversed(runs)],
                 }
@@ -132,7 +160,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/agents", dependencies=[Depends(require_admin)])
     async def create_agent(payload: AgentTargetCreate):
         agent = repo.create_agent(payload)
-        return agent.model_dump(mode="json")
+        return _mask_agent(agent)
+
+    @app.patch("/api/agents/{agent_id}", dependencies=[Depends(require_admin)])
+    async def update_agent(agent_id: str, payload: AgentTargetUpdate):
+        agent = repo.update_agent(agent_id, payload)
+        if agent is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        return _mask_agent(agent)
 
     @app.delete("/api/agents/{agent_id}", dependencies=[Depends(require_admin)])
     async def delete_agent(agent_id: str):
