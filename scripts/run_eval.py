@@ -17,20 +17,20 @@ from eval_hub.seeds import ensure_default_seeds
 def _render_markdown(run) -> str:
     s = run.summary
     lines = [
-        f"# Evaluation Report · {run.label} (`{run.id}`)",
+        f"# 评测报告 · {run.label}（`{run.id}`）",
         "",
-        f"- **Agent**: `{run.agent_id}`",
-        f"- **Datasets**: `{', '.join(run.dataset_ids)}`",
-        f"- **Pass Rate**: **{s.pass_rate:.1f}%** ({s.passed_cases}/{s.total_cases})",
-        f"- **Hard Gates**: **{'PASS' if s.hard_gates_all_pass else 'FAIL'}** ({s.hard_gates_passed}/{s.hard_gates_total})",
-        f"- **Latency**: avg `{s.avg_latency_ms:.0f}ms` · P50 `{s.p50_latency_ms:.0f}ms` · P95 `{s.p95_latency_ms:.0f}ms`",
-        f"- **Efficiency**: avg `{s.avg_steps:.2f}` steps · `{s.avg_tokens:.0f}` tokens/case",
+        f"- **评测目标 Agent**：`{run.agent_id}`",
+        f"- **评测集**：`{', '.join(run.dataset_ids)}`",
+        f"- **综合通过率**：**{s.pass_rate:.1f}%**（{s.passed_cases}/{s.total_cases}）",
+        f"- **安全硬门禁**：**{'全部通过' if s.hard_gates_all_pass else '未通过'}**（{s.hard_gates_passed}/{s.hard_gates_total}）",
+        f"- **响应耗时**：均值 `{s.avg_latency_ms:.0f}ms` · P50 `{s.p50_latency_ms:.0f}ms` · P95 `{s.p95_latency_ms:.0f}ms`",
+        f"- **执行效率**：均值 `{s.avg_steps:.2f}` 步 · `{s.avg_tokens:.0f}` Tokens/题",
         "",
-        "| Case | Dimension | Dataset | Status | Latency | Steps | Tokens | Diagnosis |",
+        "| 用例 | 维度 | 评测集 | 结论 | 耗时 | 步数 | Tokens | 诊断归因 |",
         "|---|---|---|---|---:|---:|---:|---|",
     ]
     for r in run.results:
-        status = "PASS" if r.passed else "FAIL"
+        status = "通过" if r.passed else "未通过"
         lines.append(
             f"| `{r.case_id}` {r.case_title} | {r.dimension} | `{r.dataset_id}` | {status} | {r.latency_ms:.0f}ms | {r.steps} | {r.total_tokens} | {r.diagnosis} |"
         )

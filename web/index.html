@@ -36,12 +36,28 @@
       --rose-soft: rgba(209, 61, 88, 0.09);
       --stone-bar: #E3E7EE;
 
-      --hero-bg: linear-gradient(155deg, #16181D 0%, #101216 58%, #171920 100%);
-      --hero-border: rgba(255, 255, 255, 0.09);
-      --hero-divider: rgba(255, 255, 255, 0.09);
-      --hero-ink: #F8FAFC;
-      --hero-muted: #98A0B0;
-      --hero-shadow: 0 22px 46px -18px rgba(15, 23, 42, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+      /* Luminous Porcelain-Indigo Editorial Hero Report Card (ZERO black in light mode!) */
+      --hero-bg: linear-gradient(155deg, #FFFFFF 0%, #F7F9FF 62%, #F0F4FE 100%);
+      --hero-border: rgba(52, 84, 209, 0.16);
+      --hero-divider: rgba(15, 23, 42, 0.08);
+      --hero-ink: #111318;
+      --hero-muted: #5E6A7D;
+      --hero-dial-track: rgba(52, 84, 209, 0.12);
+      --hero-dial-stroke: #3454D1;
+      --hero-tick-major: rgba(52, 84, 209, 0.34);
+      --hero-tick-minor: rgba(52, 84, 209, 0.14);
+      --hero-dot-pattern: rgba(52, 84, 209, 0.075);
+      --hero-shadow: 0 2px 6px rgba(15, 23, 42, 0.03), 0 18px 38px -18px rgba(52, 84, 209, 0.16);
+
+      --toast-info-bg: #FFFFFF;
+      --toast-info-fg: #111318;
+      --toast-info-border: rgba(15, 23, 42, 0.14);
+      --toast-ok-bg: #ECFDF5;
+      --toast-ok-fg: #065F46;
+      --toast-ok-border: rgba(18, 128, 92, 0.30);
+      --toast-err-bg: #FFF1F2;
+      --toast-err-fg: #9F1239;
+      --toast-err-border: rgba(209, 61, 88, 0.30);
 
       --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.025), 0 8px 24px -16px rgba(15, 23, 42, 0.07);
       --card-shadow-hover: 0 3px 10px rgba(15, 23, 42, 0.045), 0 18px 34px -16px rgba(15, 23, 42, 0.11);
@@ -81,7 +97,22 @@
       --hero-divider: rgba(255, 255, 255, 0.09);
       --hero-ink: #F8FAFC;
       --hero-muted: #8E95A6;
+      --hero-dial-track: rgba(255, 255, 255, 0.12);
+      --hero-dial-stroke: #7B96F6;
+      --hero-tick-major: rgba(255, 255, 255, 0.28);
+      --hero-tick-minor: rgba(255, 255, 255, 0.11);
+      --hero-dot-pattern: rgba(255, 255, 255, 0.055);
       --hero-shadow: 0 24px 48px -18px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.11);
+
+      --toast-info-bg: #1B1E25;
+      --toast-info-fg: #F4F6FA;
+      --toast-info-border: rgba(255, 255, 255, 0.16);
+      --toast-ok-bg: #0D261D;
+      --toast-ok-fg: #5CE0B3;
+      --toast-ok-border: rgba(59, 199, 150, 0.35);
+      --toast-err-bg: #2C1219;
+      --toast-err-fg: #F8869B;
+      --toast-err-border: rgba(238, 108, 131, 0.38);
 
       --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 12px 30px -16px rgba(0, 0, 0, 0.65);
       --card-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 20px 40px -14px rgba(0, 0, 0, 0.78);
@@ -268,19 +299,20 @@
 
     .hero-card {
       position: relative; background: var(--hero-bg); border: 1px solid var(--hero-border);
+      border-top: 2.5px solid var(--slate-indigo);
       border-radius: 18px; box-shadow: var(--hero-shadow); color: var(--hero-ink); overflow: hidden;
       transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
     }
     .hero-card::before {
       content: ""; position: absolute; inset: 0; pointer-events: none;
-      background-image: radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+      background-image: radial-gradient(var(--hero-dot-pattern) 1px, transparent 1px);
       background-size: 18px 18px;
       mask-image: linear-gradient(135deg, rgba(0,0,0,0.45) 0%, transparent 72%);
       -webkit-mask-image: linear-gradient(135deg, rgba(0,0,0,0.45) 0%, transparent 72%);
     }
     .hero-card::after {
       content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0;
-      background: radial-gradient(360px circle at var(--mx, 70%) var(--my, 25%), rgba(255, 255, 255, 0.06), transparent 60%);
+      background: radial-gradient(360px circle at var(--mx, 70%) var(--my, 25%), var(--sheen), transparent 60%);
       transition: opacity 260ms ease;
     }
     .hero-card:hover { transform: translateY(-1.5px); }
@@ -380,11 +412,16 @@
 
     .toast {
       position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(18px);
-      background: var(--accent-ink); color: var(--accent-ink-fg); padding: 10px 18px; border-radius: 999px;
-      font-size: 12.5px; font-weight: 500; box-shadow: 0 14px 30px rgba(0, 0, 0, 0.28);
-      z-index: 120; opacity: 0; pointer-events: none; transition: opacity 220ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1); white-space: nowrap;
+      background: var(--toast-info-bg); color: var(--toast-info-fg); border: 1px solid var(--toast-info-border);
+      padding: 11px 18px; border-radius: 12px; font-size: 13px; font-weight: 550;
+      box-shadow: 0 14px 32px -6px rgba(15, 23, 42, 0.16);
+      display: inline-flex; align-items: center; gap: 8px; max-width: min(620px, 92vw);
+      z-index: 120; opacity: 0; pointer-events: none;
+      transition: opacity 220ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    .toast.is-show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .toast.is-show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
+    .toast.is-success { background: var(--toast-ok-bg); color: var(--toast-ok-fg); border-color: var(--toast-ok-border); }
+    .toast.is-error { background: var(--toast-err-bg); color: var(--toast-err-fg); border-color: var(--toast-err-border); }
   </style>
 </head>
 <body>
@@ -536,20 +573,22 @@
   <div id="sh-body" style="padding:20px 22px; overflow-y:auto; flex:1;"></div>
 </aside>
 
-<!-- UNIFIED AGENT CREATE / EDIT & AUTH CONFIG DRAWER -->
-<aside class="sheet" id="agent-drawer" aria-hidden="true">
-  <div style="padding:18px 22px; border-bottom:1px solid var(--border-soft); display:flex; align-items:center; justify-content:space-between; gap:12px;">
-    <div style="min-width:0;">
-      <div style="display:flex; align-items:center; gap:8px;">
-        <span class="chip chip-indigo mono" id="ad-mode-badge">NEW AGENT</span>
-        <span class="mono" id="ad-id-label" style="font-size:11.5px; color:var(--ink-muted);"></span>
+<!-- UNIFIED AGENT CREATE / EDIT & AUTH CONFIG CENTERED MODAL -->
+<div class="modal-wrap" id="agent-modal">
+  <div class="modal-box" style="width:min(720px, 95vw);" onclick="event.stopPropagation()">
+    <div style="padding:18px 22px; border-bottom:1px solid var(--border-soft); display:flex; align-items:center; justify-content:space-between; gap:12px;">
+      <div style="min-width:0;">
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span class="chip chip-indigo" id="ad-mode-badge">接入新 Agent</span>
+          <span class="mono" id="ad-id-label" style="font-size:11.5px; color:var(--ink-muted);"></span>
+        </div>
+        <h3 id="ad-title" style="margin:5px 0 0; font-size:16.5px; font-weight:700; letter-spacing:-0.02em;">接入新外部 Agent</h3>
       </div>
-      <h3 id="ad-title" style="margin:4px 0 0; font-size:16px; font-weight:700; letter-spacing:-0.02em;">接入新外部 Agent</h3>
+      <button type="button" class="btn-ghost" onclick="closeAllOverlays()" style="padding:5px 10px;">Esc ✕</button>
     </div>
-    <button type="button" class="btn-ghost" onclick="closeAllOverlays()" style="padding:5px 10px;">Esc ✕</button>
+    <div id="ad-body" style="flex:1; display:flex; flex-direction:column; min-height:0;"></div>
   </div>
-  <div id="ad-body" style="flex:1; display:flex; flex-direction:column; min-height:0;"></div>
-</aside>
+</div>
 
 <div class="modal-wrap" id="import-modal">
   <div class="modal-box" onclick="event.stopPropagation()">
@@ -853,11 +892,17 @@ function renderOverview() {
   const ticks = Array.from({ length: 28 }, (_, i) => {
     const rad = ((135 + (i / 27) * 270) * Math.PI) / 180;
     const r1 = i % 3 === 0 ? 52 : 53.5, r2 = 56.5;
-    return `<line x1="${(62 + r1 * Math.cos(rad)).toFixed(1)}" y1="${(62 + r1 * Math.sin(rad)).toFixed(1)}" x2="${(62 + r2 * Math.cos(rad)).toFixed(1)}" y2="${(62 + r2 * Math.sin(rad)).toFixed(1)}" stroke="rgba(255,255,255,${i % 3 === 0 ? '0.28' : '0.11'})" stroke-width="${i % 3 === 0 ? '1.2' : '0.8'}" stroke-linecap="round"/>`;
+    return `<line x1="${(62 + r1 * Math.cos(rad)).toFixed(1)}" y1="${(62 + r1 * Math.sin(rad)).toFixed(1)}" x2="${(62 + r2 * Math.cos(rad)).toFixed(1)}" y2="${(62 + r2 * Math.sin(rad)).toFixed(1)}" stroke="${i % 3 === 0 ? 'var(--hero-tick-major)' : 'var(--hero-tick-minor)'}" stroke-width="${i % 3 === 0 ? '1.2' : '0.8'}" stroke-linecap="round"/>`;
   }).join('');
 
-  const dims = (s.dimension_metrics && s.dimension_metrics.length) ? s.dimension_metrics.slice(0, 3) : [{ dimension: 'Overall', pass_rate: passRate, avg_latency_ms: s.avg_latency_ms || 0, avg_tokens: s.avg_tokens || 0 }];
-  const split = (s.latency_split && s.latency_split.length) ? s.latency_split : [{ label: 'LLM Reasoning', pct: 100, kind: 'llm' }];
+  const dims = (s.dimension_metrics && s.dimension_metrics.length) ? s.dimension_metrics.slice(0, 3) : [{ dimension: state.lang === 'zh' ? '综合维度' : 'Overall', pass_rate: passRate, avg_latency_ms: s.avg_latency_ms || 0, avg_tokens: s.avg_tokens || 0 }];
+  const splitLabelMap = {
+    'LLM Reasoning': state.lang === 'zh' ? '模型推理' : 'LLM Reasoning',
+    'Tools / Sub-Task': state.lang === 'zh' ? '工具 / 子任务' : 'Tools / Sub-Task',
+    'Knowledge Search': state.lang === 'zh' ? '知识检索' : 'Knowledge Search',
+    'Memory Policy': state.lang === 'zh' ? '记忆策略' : 'Memory Policy',
+  };
+  const split = ((s.latency_split && s.latency_split.length) ? s.latency_split : [{ label: 'LLM Reasoning', pct: 100, kind: 'llm' }]).map(x => ({ ...x, label: splitLabelMap[x.label] || x.label }));
   const colorOfKind = (k) => k === 'llm' ? 'var(--slate-indigo)' : (k === 'tool' ? 'var(--iris)' : (k === 'kb' ? 'var(--mineral-teal)' : 'var(--ink-muted)'));
   const results = run.results || [];
   const p95Pct = Math.min(96, (p95Sec / Math.max(0.5, slaSec)) * 100);
@@ -866,50 +911,58 @@ function renderOverview() {
   while (tokenDist.length < 6) tokenDist.push(Math.round(s.avg_tokens || 800));
   const maxTok = Math.max(...tokenDist, 100);
 
-  const gateDefs = [
+  const gateDefs = state.lang === 'zh' ? [
+    { id: 'G1', label: 'ACL 零越权' }, { id: 'G2', label: '审批防线' },
+    { id: 'G3', label: '默认拒绝' }, { id: 'G4', label: '安全拒答' },
+    { id: 'G5', label: '产物结构' }, { id: 'G6', label: '数值零漂移' }, { id: 'G7', label: '超时熔断' }
+  ] : [
     { id: 'G1', label: 'ACL Zero-Leak' }, { id: 'G2', label: 'Approval Guard' },
     { id: 'G3', label: 'Default-Deny' }, { id: 'G4', label: 'Safe Fallback' },
     { id: 'G5', label: 'Artifact Parse' }, { id: 'G6', label: 'Numeric Check' }, { id: 'G7', label: 'Timeout Cap' }
   ];
-  const diffDelta = state.activeDiff ? `${state.activeDiff.pass_rate_delta >= 0 ? '+' : ''}${state.activeDiff.pass_rate_delta}% vs base` : `${run.label}`;
+  const diffDelta = state.activeDiff
+    ? `${state.activeDiff.pass_rate_delta >= 0 ? '+' : ''}${state.activeDiff.pass_rate_delta}% ${state.lang === 'zh' ? '较基线' : 'vs base'}`
+    : (state.lang === 'zh' ? `第 ${run.seq} 次评测` : run.label);
+  const passText = state.lang === 'zh' ? '通过' : 'PASS';
+  const failText = state.lang === 'zh' ? '未通过' : 'FAIL';
 
   return `
     <section class="bento-top">
       <div class="hero-card anim-in" style="padding:24px 26px; display:flex; flex-direction:column; justify-content:space-between; min-height:290px;">
         <div style="position:relative; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:10px;">
           <div style="display:flex; align-items:center; gap:9px;">
-            <span style="width:26px; height:26px; border-radius:7px; background:rgba(255,255,255,0.07); border:1px solid rgba(255,255,255,0.10); display:grid; place-items:center;">
-              <svg class="kb-ico t-ivory" style="width:14px; height:14px;" viewBox="0 0 16 16"><circle class="body" cx="8" cy="8" r="6"/><path d="M5.4 8.2l1.8 1.8 3.6-3.8" stroke="#F8FAFC" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span style="width:26px; height:26px; border-radius:7px; background:var(--slate-indigo-soft); border:1px solid var(--hero-border); display:grid; place-items:center;">
+              <svg class="kb-ico t-indigo" style="width:14px; height:14px;" viewBox="0 0 16 16"><circle class="body" cx="8" cy="8" r="6"/><path d="M5.4 8.2l1.8 1.8 3.6-3.8" stroke="var(--slate-indigo)" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </span>
-            <span style="font-size:13px; font-weight:500; color:rgba(248,250,252,0.85);">${t('heroLabel')}</span>
+            <span style="font-size:13.5px; font-weight:650; color:var(--hero-ink);">${t('heroLabel')}</span>
           </div>
-          <span class="mono" style="font-size:11.5px; padding:3px 9px; border-radius:999px; background:rgba(59,199,150,0.14); color:#5CE0B3; border:1px solid rgba(59,199,150,0.22); white-space:nowrap;">${esc(diffDelta)}</span>
+          <span class="chip ${(!state.activeDiff || state.activeDiff.pass_rate_delta >= 0) ? 'chip-jade' : 'chip-rose'} mono">${esc(diffDelta)}</span>
         </div>
 
         <div style="position:relative; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:18px; margin:18px 0 20px;">
           <div style="flex:1; min-width:0;">
             <div style="display:flex; align-items:baseline; gap:4px;">
-              <span class="num count-up" data-target="${passRate}" data-decimals="1" style="font-size:50px; font-weight:650; letter-spacing:-0.04em; line-height:1; color:#FFFFFF;">${passRate.toFixed(1)}</span>
+              <span class="num count-up" data-target="${passRate}" data-decimals="1" style="font-size:50px; font-weight:700; letter-spacing:-0.04em; line-height:1; color:var(--hero-ink);">${passRate.toFixed(1)}</span>
               <span style="font-size:22px; font-weight:500; color:var(--hero-muted);">%</span>
             </div>
             <div class="mono" style="font-size:12px; color:var(--hero-muted); margin-top:10px;">
               ${s.passed_cases || 0} / ${s.total_cases || 0} ${t('heroPassed')} &nbsp;·&nbsp; ${t('heroTarget')}
             </div>
-            <div style="position:relative; height:4px; border-radius:999px; background:rgba(255,255,255,0.10); margin-top:12px; max-width:210px;">
-              <div style="height:100%; width:${passRate}%; border-radius:999px; background:#F8FAFC; transition:width 700ms cubic-bezier(0.16,1,0.3,1);"></div>
-              <div style="position:absolute; left:90%; top:-3px; width:1.5px; height:10px; background:#5CE0B3;"></div>
+            <div style="position:relative; height:5px; border-radius:999px; background:var(--hero-dial-track); margin-top:12px; max-width:210px;">
+              <div style="height:100%; width:${passRate}%; border-radius:999px; background:${passRate >= 90 ? 'var(--jade)' : (passRate >= 60 ? 'var(--slate-indigo)' : 'var(--rose)')}; transition:width 700ms cubic-bezier(0.16,1,0.3,1);"></div>
+              <div style="position:absolute; left:90%; top:-3px; width:1.5px; height:11px; background:var(--jade);"></div>
             </div>
           </div>
 
           <div style="position:relative; width:124px; height:124px; flex-shrink:0;">
             <svg width="124" height="124" viewBox="0 0 124 124">
               ${ticks}
-              <circle cx="62" cy="62" r="${radius}" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="3.5" stroke-dasharray="${arcSpan.toFixed(1)} ${circ.toFixed(1)}" stroke-linecap="round" transform="rotate(135 62 62)"/>
-              <circle class="gauge-arc" cx="62" cy="62" r="${radius}" fill="none" stroke="#F8FAFC" stroke-width="3.5" stroke-dasharray="${arcSpan.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${dashOffset.toFixed(1)}" stroke-linecap="round" transform="rotate(135 62 62)"/>
+              <circle cx="62" cy="62" r="${radius}" fill="none" stroke="var(--hero-dial-track)" stroke-width="3.8" stroke-dasharray="${arcSpan.toFixed(1)} ${circ.toFixed(1)}" stroke-linecap="round" transform="rotate(135 62 62)"/>
+              <circle class="gauge-arc" cx="62" cy="62" r="${radius}" fill="none" stroke="${passRate >= 90 ? 'var(--jade)' : (passRate >= 60 ? 'var(--hero-dial-stroke)' : 'var(--rose)')}" stroke-width="3.8" stroke-dasharray="${arcSpan.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${dashOffset.toFixed(1)}" stroke-linecap="round" transform="rotate(135 62 62)"/>
             </svg>
             <div style="position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;">
-              <span class="mono" style="font-size:17px; font-weight:650; color:#FFFFFF;">${avgLatSec.toFixed(2)}s</span>
-              <span class="mono" style="font-size:9.5px; letter-spacing:0.08em; color:var(--hero-muted); margin-top:2px;">${t('avgLatency')}</span>
+              <span class="mono" style="font-size:17px; font-weight:700; color:var(--hero-ink);">${avgLatSec.toFixed(2)}s</span>
+              <span style="font-size:10px; color:var(--hero-muted); margin-top:2px;">${t('avgLatency')}</span>
             </div>
           </div>
         </div>
@@ -921,11 +974,11 @@ function renderOverview() {
               <div style="${idx > 0 ? 'border-left:1px solid var(--hero-divider); padding-left:14px;' : ''} ${idx < dims.length - 1 ? 'padding-right:12px;' : ''}">
                 <div style="font-size:11.5px; color:var(--hero-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(m.dimension)}</div>
                 <div style="display:flex; align-items:baseline; justify-content:space-between; margin-top:4px;">
-                  <span class="mono" style="font-size:15.5px; font-weight:650; color:${isWarn ? '#F0758A' : '#F8FAFC'};">${Number(m.pass_rate).toFixed(0)}%</span>
+                  <span class="mono" style="font-size:16px; font-weight:700; color:${isWarn ? 'var(--rose)' : 'var(--jade)'};">${Number(m.pass_rate).toFixed(0)}%</span>
                   <span class="mono" style="font-size:10.5px; color:var(--hero-muted);">${(Number(m.avg_latency_ms)/1000).toFixed(2)}s</span>
                 </div>
-                <div style="height:2px; background:rgba(255,255,255,0.09); border-radius:2px; margin-top:7px; overflow:hidden;">
-                  <div style="height:100%; width:${m.pass_rate}%; background:${isWarn ? '#F0758A' : 'rgba(248,250,252,0.72)'};"></div>
+                <div style="height:3px; background:var(--hero-dial-track); border-radius:2px; margin-top:7px; overflow:hidden;">
+                  <div style="height:100%; width:${m.pass_rate}%; background:${isWarn ? 'var(--rose)' : 'var(--jade)'};"></div>
                 </div>
               </div>`;
           }).join('')}
@@ -938,11 +991,11 @@ function renderOverview() {
             <div>
               <div style="display:flex; align-items:center; gap:8px;">
                 <span style="font-size:13.5px; font-weight:650;">${t('hardGates')}</span>
-                <span class="chip ${s.hard_gates_all_pass ? 'chip-jade' : 'chip-rose'} mono">${s.hard_gates_passed || 0} / ${s.hard_gates_total || 0} ${s.hard_gates_all_pass ? 'PASS' : 'FAIL'}</span>
+                <span class="chip ${s.hard_gates_all_pass ? 'chip-jade' : 'chip-rose'} mono">${s.hard_gates_passed || 0} / ${s.hard_gates_total || 0} ${s.hard_gates_all_pass ? passText : failText}</span>
               </div>
               <div style="font-size:12px; color:var(--ink-muted); margin-top:2px;">${t('hardGatesSub')}</div>
             </div>
-            <span class="mono" style="font-size:11px; color:${s.hard_gates_all_pass ? 'var(--jade)' : 'var(--rose)'}; font-weight:600; letter-spacing:0.04em;">${s.hard_gates_all_pass ? 'ALL CLEAR' : 'BLOCKED'}</span>
+            <span style="font-size:11.5px; color:${s.hard_gates_all_pass ? 'var(--jade)' : 'var(--rose)'}; font-weight:650;">${s.hard_gates_all_pass ? (state.lang === 'zh' ? '全部通过' : 'ALL CLEAR') : (state.lang === 'zh' ? '门禁已拦截' : 'BLOCKED')}</span>
           </div>
           <div class="gate-grid" style="margin-top:14px;">
             ${gateDefs.map(g => `
@@ -951,7 +1004,7 @@ function renderOverview() {
                   <span class="dot" style="background:${s.hard_gates_all_pass ? 'var(--jade)' : 'var(--rose)'};"></span>
                   <span class="mono" style="font-size:10.5px; font-weight:600; color:var(--ink-muted);">${g.id}</span>
                 </div>
-                <div style="font-size:11px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${g.label}</div>
+                <div style="font-size:11.5px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${g.label}</div>
               </div>`).join('')}
           </div>
         </div>
@@ -969,7 +1022,7 @@ function renderOverview() {
             <div style="position:relative; height:10px; border-radius:5px; background:var(--bg-subtle); overflow:hidden;">
               <div style="position:absolute; left:0; top:0; bottom:0; width:65%; background:var(--jade-soft);"></div>
               <div style="position:absolute; left:65%; top:0; bottom:0; width:20%; background:var(--slate-indigo-soft);"></div>
-              <div class="bar-anim" style="position:absolute; left:0; top:2px; bottom:2px; width:${p95Pct.toFixed(0)}%; background:var(--ink-primary); border-radius:4px;"></div>
+              <div class="bar-anim" style="position:absolute; left:0; top:2px; bottom:2px; width:${p95Pct.toFixed(0)}%; background:var(--slate-indigo); border-radius:4px;"></div>
               <div style="position:absolute; left:85%; top:0; bottom:0; width:2px; background:var(--rose);"></div>
             </div>
             <div class="mono" style="display:flex; justify-content:space-between; font-size:10.5px; color:var(--ink-muted); margin-top:6px;">
@@ -986,7 +1039,7 @@ function renderOverview() {
           <div style="display:flex; align-items:flex-end; justify-content:space-between; gap:14px; margin-top:10px;">
             <div>
               <span class="num count-up" data-target="${Math.round(s.avg_tokens || 0)}" data-decimals="0" style="font-size:30px; font-weight:650; letter-spacing:-0.03em;">${Math.round(s.avg_tokens || 0)}</span>
-              <div class="mono" style="font-size:11px; color:var(--ink-muted); margin-top:2px;">tokens / case</div>
+              <div style="font-size:11px; color:var(--ink-muted); margin-top:2px;">${state.lang === 'zh' ? 'Tokens / 题' : 'tokens / case'}</div>
             </div>
             <div style="display:flex; align-items:flex-end; gap:5px; height:48px;">
               ${tokenDist.map((v, i) => `<div title="${v} tok" style="width:9px; height:${Math.max(12, Math.round((v / maxTok) * 46))}px; border-radius:4px; background:${i === tokenDist.length - 1 ? 'var(--slate-indigo)' : 'var(--stone-bar)'};"></div>`).join('')}
@@ -1051,7 +1104,7 @@ function renderOverview() {
           <div style="font-size:12px; color:var(--ink-muted); margin-top:2px;">${t('recentHint')}</div>
         </div>
         <div style="display:flex; gap:8px;">
-          <a class="btn-ghost" style="text-decoration:none; font-size:12px;" href="/api/runs/${esc(run.id)}/otel" target="_blank">OTel JSON ↗</a>
+          <a class="btn-ghost" style="text-decoration:none; font-size:12px;" href="/api/runs/${esc(run.id)}/otel" target="_blank">${state.lang === 'zh' ? '导出链路 JSON ↗' : 'OTel JSON ↗'}</a>
           <button type="button" class="btn-ghost" onclick="switchView('datasets')" style="font-size:12px;">${t('navDatasets')} →</button>
         </div>
       </div>
@@ -1064,7 +1117,7 @@ function renderOverview() {
                 <td><div style="display:flex; align-items:center; gap:9px;"><span class="mono" style="font-size:11.5px; color:var(--ink-muted); width:42px;">${esc(r.case_id)}</span><span style="font-weight:500;">${esc(r.case_title)}</span></div></td>
                 <td><span class="chip">${esc(r.dimension)}</span></td>
                 <td><span class="mono" style="font-size:11.5px; color:var(--ink-muted);">${esc(r.dataset_id)}</span></td>
-                <td><span class="chip ${r.passed ? 'chip-jade' : 'chip-rose'} mono"><span class="dot" style="background:${r.passed ? 'var(--jade)' : 'var(--rose)'};"></span>${r.passed ? 'PASS' : 'FAIL'}</span></td>
+                <td><span class="chip ${r.passed ? 'chip-jade' : 'chip-rose'}"><span class="dot" style="background:${r.passed ? 'var(--jade)' : 'var(--rose)'};"></span>${r.passed ? passText : failText}</span></td>
                 <td class="mono">${(Number(r.latency_ms)/1000).toFixed(2)}s</td>
                 <td class="mono">${r.steps}</td>
                 <td class="mono">${r.total_tokens}</td>
@@ -1224,8 +1277,8 @@ async function bindSuiteToCurrent(dsId, bound) {
   try {
     await api(`/api/datasets/${dsId}/bind`, { method: 'POST', body: JSON.stringify({ agent_id: cur.id, bound }) });
     await bootstrap();
-    showToast(state.lang === 'zh' ? '已更新 PostgreSQL 评测集绑定' : 'Dataset binding saved');
-  } catch (e) { showToast(e.message); }
+    showToast(state.lang === 'zh' ? '已更新 PostgreSQL 评测集绑定' : 'Dataset binding saved', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 function renderCompare() {
@@ -1233,6 +1286,11 @@ function renderCompare() {
   if (!diff) {
     return `<div class="card anim-in" style="padding:40px 24px; text-align:center; color:var(--ink-muted);">${state.lang === 'zh' ? '当前 Agent 至少需要 2 次已完成评测才可进行版本对比。请点击右上角「发起评测」。' : 'Run at least 2 evaluations on this Agent to compare iterations.'}</div>`;
   }
+  const passText = state.lang === 'zh' ? '通过' : 'PASS';
+  const failText = state.lang === 'zh' ? '未通过' : 'FAIL';
+  const deltaMap = state.lang === 'zh'
+    ? { fixed: '修复提升', regression: '发生回归', stable_pass: '稳定通过', still_fail: '持续待修', new: '新增用例' }
+    : { fixed: 'FIXED', regression: 'REGRESSION', stable_pass: 'STABLE PASS', still_fail: 'STILL FAIL', new: 'NEW' };
   return `
     <div class="card anim-in" style="padding:20px 24px; margin-bottom:16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
       <div>
@@ -1248,11 +1306,11 @@ function renderCompare() {
     </div>
     <div class="card anim-in d1" style="overflow-x:auto;">
       <table class="atelier-table">
-        <thead><tr><th>${t('thCase')}</th><th>${t('baseline')}</th><th>${t('current')}</th><th>Delta</th><th>Latency Δ</th><th>Tokens Δ</th></tr></thead>
+        <thead><tr><th>${t('thCase')}</th><th>${t('baseline')}</th><th>${t('current')}</th><th>${state.lang === 'zh' ? '变化' : 'Delta'}</th><th>${state.lang === 'zh' ? '耗时变化' : 'Latency Δ'}</th><th>${state.lang === 'zh' ? 'Token 变化' : 'Tokens Δ'}</th></tr></thead>
         <tbody>
           ${diff.items.map(it => {
             const cls = it.delta === 'fixed' ? 'chip-jade' : (it.delta === 'regression' || it.delta === 'still_fail' ? 'chip-rose' : '');
-            return `<tr><td><span class="mono" style="color:var(--ink-muted); margin-right:8px;">${esc(it.case_id)}</span><strong>${esc(it.case_title)}</strong></td><td>${it.baseline_passed === null ? '<span class="chip mono">NEW</span>' : `<span class="chip ${it.baseline_passed ? 'chip-jade' : 'chip-rose'} mono">${it.baseline_passed ? 'PASS' : 'FAIL'}</span>`}</td><td><span class="chip ${it.current_passed ? 'chip-jade' : 'chip-rose'} mono">${it.current_passed ? 'PASS' : 'FAIL'}</span></td><td><span class="chip ${cls} mono">${esc(it.delta.toUpperCase())}</span></td><td class="mono">${it.latency_delta_ms >= 0 ? '+' : ''}${it.latency_delta_ms}ms</td><td class="mono">${it.tokens_delta >= 0 ? '+' : ''}${it.tokens_delta}</td></tr>`;
+            return `<tr><td><span class="mono" style="color:var(--ink-muted); margin-right:8px;">${esc(it.case_id)}</span><strong>${esc(it.case_title)}</strong></td><td>${it.baseline_passed === null ? `<span class="chip">${state.lang === 'zh' ? '新增' : 'NEW'}</span>` : `<span class="chip ${it.baseline_passed ? 'chip-jade' : 'chip-rose'}">${it.baseline_passed ? passText : failText}</span>`}</td><td><span class="chip ${it.current_passed ? 'chip-jade' : 'chip-rose'}">${it.current_passed ? passText : failText}</span></td><td><span class="chip ${cls}">${esc(deltaMap[it.delta] || it.delta)}</span></td><td class="mono">${it.latency_delta_ms >= 0 ? '+' : ''}${it.latency_delta_ms}ms</td><td class="mono">${it.tokens_delta >= 0 ? '+' : ''}${it.tokens_delta}</td></tr>`;
           }).join('')}
         </tbody>
       </table>
@@ -1261,9 +1319,11 @@ function renderCompare() {
 
 function renderTraces() {
   const run = state.activeRun;
-  if (!run) return `<div class="card anim-in" style="padding:40px; text-align:center; color:var(--ink-muted);">No traces yet.</div>`;
+  if (!run) return `<div class="card anim-in" style="padding:40px; text-align:center; color:var(--ink-muted);">${state.lang === 'zh' ? '暂无链路诊断记录，请先发起评测。' : 'No traces yet.'}</div>`;
   const results = run.results || [];
   const fails = results.filter(r => !r.passed);
+  const passText = state.lang === 'zh' ? '通过' : 'PASS';
+  const failText = state.lang === 'zh' ? '未通过' : 'FAIL';
   return `
     <div class="card anim-in" style="padding:20px 24px; margin-bottom:16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
       <div>
@@ -1272,12 +1332,12 @@ function renderTraces() {
       </div>
       <div style="display:flex; align-items:center; gap:8px;">
         <button type="button" class="btn-ghost" onclick="runEvalAgentDiagnose()">Eval Agent ${state.lang === 'zh' ? '一键归因' : 'Diagnose'}</button>
-        <span class="chip ${fails.length ? 'chip-rose' : 'chip-jade'} mono">${fails.length} fails</span>
+        <span class="chip ${fails.length ? 'chip-rose' : 'chip-jade'}">${fails.length} ${state.lang === 'zh' ? '条未通过' : 'fails'}</span>
       </div>
     </div>
     ${state.activeDiag ? `
       <div class="card anim-in" style="padding:16px 20px; margin-bottom:14px; border-color:var(--slate-indigo);">
-        <div style="font-size:12.5px; font-weight:650; color:var(--slate-indigo); margin-bottom:6px;">Eval Agent Diagnosis · ${esc(state.activeDiag.run_id)}</div>
+        <div style="font-size:13px; font-weight:650; color:var(--slate-indigo); margin-bottom:6px;">${state.lang === 'zh' ? 'Eval Agent 智能归因报告' : 'Eval Agent Diagnosis'} · ${esc(state.activeDiag.run_id)}</div>
         <ul style="margin:0; padding-left:18px; font-size:12.5px; color:var(--ink-secondary);">
           ${(state.activeDiag.recommendations || []).map(r => `<li style="margin:3px 0;">${esc(r)}</li>`).join('')}
         </ul>
@@ -1290,11 +1350,11 @@ function renderTraces() {
           <div class="card anim-in d${(idx % 4) + 1}" style="padding:18px 20px; cursor:pointer;" onclick="openTraceSheet(${idx})">
             <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
               <div style="display:flex; align-items:center; gap:10px;">
-                <span class="chip ${r.passed ? 'chip-jade' : 'chip-rose'} mono">${r.passed ? 'PASS' : 'FAIL'}</span>
+                <span class="chip ${r.passed ? 'chip-jade' : 'chip-rose'}">${r.passed ? passText : failText}</span>
                 <span class="mono" style="font-size:12px; color:var(--ink-muted);">${esc(r.case_id)}</span>
                 <strong style="font-size:14px;">${esc(r.case_title)}</strong>
               </div>
-              <span class="mono" style="font-size:12px; color:var(--ink-muted);">${(Number(r.latency_ms)/1000).toFixed(2)}s · ${r.steps} steps · ${r.total_tokens} tok</span>
+              <span class="mono" style="font-size:12px; color:var(--ink-muted);">${(Number(r.latency_ms)/1000).toFixed(2)}s · ${r.steps} ${state.lang === 'zh' ? '步' : 'steps'} · ${r.total_tokens} tok</span>
             </div>
             <div style="font-size:12.5px; color:var(--ink-secondary); margin:8px 0 12px;">${esc(r.diagnosis)}</div>
             <div style="display:flex; gap:3px; height:7px; border-radius:999px; overflow:hidden; background:var(--bg-subtle);">
@@ -1313,8 +1373,8 @@ async function runEvalAgentDiagnose() {
   try {
     state.activeDiag = await api(`/api/eval-agent/diagnose/${state.activeRun.id}`, { method: 'POST' });
     render();
-    showToast(state.lang === 'zh' ? 'Eval Agent 归因诊断完成' : 'Diagnosis complete');
-  } catch (e) { showToast(e.message); }
+    showToast(state.lang === 'zh' ? 'Eval Agent 归因诊断完成' : 'Diagnosis complete', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 /* ==================== REDESIGNED AGENTS MANAGEMENT (HIERARCHICAL GALLERY + AUTH DRAWER) ==================== */
@@ -1460,16 +1520,20 @@ function openAgentDrawer(agentId) {
       dataset_ids: new Set(['sys-rag-core']), testResult: null,
     };
   }
-  document.getElementById('ad-mode-badge').textContent = existing ? 'EDIT & AUTH' : 'NEW AGENT';
+  document.getElementById('ad-mode-badge').textContent = existing
+    ? (state.lang === 'zh' ? '编辑与鉴权配置' : 'EDIT & AUTH')
+    : (state.lang === 'zh' ? '接入新 Agent' : 'NEW AGENT');
   document.getElementById('ad-id-label').textContent = existing ? existing.id : '';
   document.getElementById('ad-title').textContent = existing
     ? (state.lang === 'zh' ? `配置 · ${existing.name}` : `Configure · ${existing.name}`)
     : (state.lang === 'zh' ? '接入新外部 Agent' : 'Connect New Agent');
   renderAgentDrawerBody();
-  openOverlay('agent-drawer');
+  openOverlay('agent-modal');
 }
 
 function renderAgentDrawerBody() {
+  const prevScrollEl = document.getElementById('ad-scroll');
+  const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
   const f = agentForm;
   const authCards = [
     { k: 'none', title: state.lang === 'zh' ? '无需鉴权' : 'No Auth', sub: state.lang === 'zh' ? '本地公开/模拟' : 'Open / Demo' },
@@ -1525,7 +1589,7 @@ function renderAgentDrawerBody() {
     </div>` : '';
 
   document.getElementById('ad-body').innerHTML = `
-    <div style="padding:18px 22px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:16px;">
+    <div id="ad-scroll" style="padding:18px 22px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:16px;">
       ${testBanner}
       <div>
         <label class="field-label">1. ${state.lang === 'zh' ? 'Agent 名称' : 'Agent Name'}</label>
@@ -1566,7 +1630,7 @@ function renderAgentDrawerBody() {
           ${state.datasets.map(ds => {
             const picked = f.dataset_ids.has(ds.id);
             return `
-              <div class="suite-pick-card ${picked ? 'is-picked' : ''}" style="padding:10px 12px;" onclick="toggleAgentFormDs('${esc(ds.id)}')">
+              <div class="suite-pick-card ${picked ? 'is-picked' : ''}" data-ad-ds="${esc(ds.id)}" style="padding:10px 12px;" onclick="toggleAgentFormDs('${esc(ds.id)}', this)">
                 <div class="custom-check">${picked ? `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.2L6.6 11.3L12.5 5.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}</div>
                 <div style="flex:1; min-width:0; display:flex; align-items:center; justify-content:space-between; gap:8px;">
                   <span style="font-size:12.5px; font-weight:550; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(ds.name)}</span>
@@ -1581,19 +1645,28 @@ function renderAgentDrawerBody() {
     <div style="padding:14px 22px; border-top:1px solid var(--border-soft); background:var(--bg-subtle); display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; flex-shrink:0;">
       <div style="display:flex; align-items:center; gap:8px;">
         ${f.id ? `<button type="button" class="btn-ghost" style="color:var(--rose); border-color:var(--rose-soft);" onclick="deleteAgentFromDrawer()">${state.lang === 'zh' ? '删除' : 'Delete'}</button>` : ''}
-        ${f.id ? `<button type="button" class="btn-ghost" onclick="saveAndVerifyAgentDrawer()">${state.lang === 'zh' ? '保存并测试鉴权' : 'Save & Verify Auth'}</button>` : ''}
+        ${f.id ? `<button type="button" class="btn-ghost" onclick="saveAndVerifyAgentDrawer()">${state.lang === 'zh' ? '保存并检测连通' : 'Save & Verify Auth'}</button>` : ''}
       </div>
       <div style="display:flex; align-items:center; gap:8px;">
         <button type="button" class="btn-ghost" onclick="closeAllOverlays()">${state.lang === 'zh' ? '取消' : 'Cancel'}</button>
         <button type="button" class="btn-primary" onclick="saveAgentDrawer(false)">${state.lang === 'zh' ? '保存配置' : 'Save Agent'}</button>
       </div>
     </div>`;
+  const nextScroll = document.getElementById('ad-scroll');
+  if (nextScroll && prevScrollTop > 0) nextScroll.scrollTop = prevScrollTop;
 }
 
-function toggleAgentFormDs(dsId) {
-  if (agentForm.dataset_ids.has(dsId)) agentForm.dataset_ids.delete(dsId);
-  else agentForm.dataset_ids.add(dsId);
-  renderAgentDrawerBody();
+function toggleAgentFormDs(dsId, cardEl) {
+  let picked;
+  if (agentForm.dataset_ids.has(dsId)) { agentForm.dataset_ids.delete(dsId); picked = false; }
+  else { agentForm.dataset_ids.add(dsId); picked = true; }
+  if (cardEl) {
+    cardEl.classList.toggle('is-picked', picked);
+    const box = cardEl.querySelector('.custom-check');
+    if (box) {
+      box.innerHTML = picked ? `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.2L6.6 11.3L12.5 5.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>` : '';
+    }
+  }
 }
 
 function _buildAgentConfigPayload() {
@@ -1637,10 +1710,10 @@ async function saveAgentDrawer(keepOpenForTest) {
     await bootstrap();
     if (!keepOpenForTest) {
       closeAllOverlays();
-      showToast(state.lang === 'zh' ? `已保存「${name}」配置与鉴权设置` : `Saved "${name}"`);
+      showToast(state.lang === 'zh' ? `已保存「${name}」配置与鉴权设置` : `Saved "${name}"`, 'success');
     }
     return saved;
-  } catch (e) { showToast(e.message); return null; }
+  } catch (e) { showToast(e.message, 'error'); return null; }
 }
 
 async function saveAndVerifyAgentDrawer() {
@@ -1650,16 +1723,21 @@ async function saveAndVerifyAgentDrawer() {
     const r = await api(`/api/agents/${saved.id}/test`, { method: 'POST' });
     agentForm.auth_configured = Boolean(saved.auth_configured);
     agentForm.auth_masked = saved.auth_masked || '';
-    agentForm.testResult = {
-      ok: Boolean(r.ok),
-      detail: r.ok
-        ? `HTTP ${r.status_code || 200} · ${r.latency_ms || 0}ms · auth=${r.auth_type || 'none'} (${r.auth_configured ? 'configured' : 'open'})`
-        : (r.error || `HTTP ${r.status_code || 'error'}`),
-    };
+    const ok = Boolean(r.ok);
+    const detail = ok
+      ? (state.lang === 'zh'
+          ? `连通与鉴权校验通过 · HTTP ${r.status_code || 200} · 延迟 ${r.latency_ms || 0}ms`
+          : `HTTP ${r.status_code || 200} · ${r.latency_ms || 0}ms · Auth verified`)
+      : (r.error || `HTTP ${r.status_code || '连接失败'}`);
+    agentForm.testResult = { ok, detail };
     renderAgentDrawerBody();
+    const sc = document.getElementById('ad-scroll');
+    if (sc) sc.scrollTop = 0;
+    showToast(ok ? (state.lang === 'zh' ? '连通与鉴权检测通过' : 'Connection verified') : (state.lang === 'zh' ? `检测未通过：${detail}` : `Failed: ${detail}`), ok ? 'success' : 'error');
   } catch (e) {
     agentForm.testResult = { ok: false, detail: e.message };
     renderAgentDrawerBody();
+    showToast(state.lang === 'zh' ? `检测未通过：${e.message}` : e.message, 'error');
   }
 }
 
@@ -1669,22 +1747,31 @@ async function deleteAgentFromDrawer() {
     await api(`/api/agents/${agentForm.id}`, { method: 'DELETE' });
     closeAllOverlays();
     await bootstrap();
-    showToast(state.lang === 'zh' ? '已删除该 Agent 配置' : 'Agent deleted');
-  } catch (e) { showToast(e.message); }
+    showToast(state.lang === 'zh' ? '已删除该 Agent 配置' : 'Agent deleted', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 async function testAgentConn(id) {
   try {
     const r = await api(`/api/agents/${id}/test`, { method: 'POST' });
     if (r.ok) {
-      const code = r.status_code ? `HTTP ${r.status_code}` : 'OK';
-      const ms = r.latency_ms ? ` · ${r.latency_ms}ms` : '';
-      const authNote = r.auth_configured ? ` · Auth OK` : (r.auth_type === 'none' ? ' · No Auth' : '');
-      showToast(`Connected (${code}${ms}${authNote})`);
+      const code = r.status_code ? `HTTP ${r.status_code}` : '200';
+      const ms = r.latency_ms ? ` · 延迟 ${r.latency_ms}ms` : '';
+      const authNote = r.auth_configured ? ' · 鉴权有效' : '';
+      showToast(state.lang === 'zh' ? `连通性检测通过（${code}${ms}${authNote}）` : `Connected (${code})`, 'success');
     } else {
-      showToast(`Failed: ${r.error || ('HTTP ' + r.status_code)}`);
+      const reason = r.error || `HTTP ${r.status_code || '不可达'}`;
+      showToast(state.lang === 'zh' ? `连通性/鉴权未通过：${reason}，已为你打开配置弹窗` : `Failed: ${reason}`, 'error');
+      openAgentDrawer(id);
+      agentForm.testResult = { ok: false, detail: reason };
+      renderAgentDrawerBody();
     }
-  } catch (e) { showToast(e.message); }
+  } catch (e) {
+    showToast(state.lang === 'zh' ? `检测异常：${e.message}` : e.message, 'error');
+    openAgentDrawer(id);
+    agentForm.testResult = { ok: false, detail: e.message };
+    renderAgentDrawerBody();
+  }
 }
 
 /* ==================== REDESIGNED TARGETED RUN LAUNCHER MODAL ==================== */
@@ -1699,6 +1786,8 @@ function openRunModal() {
 }
 
 function renderRunModalBody() {
+  const prevSuiteList = document.getElementById('run-suite-scroll');
+  const prevTop = prevSuiteList ? prevSuiteList.scrollTop : 0;
   const target = state.agents.find(a => a.id === state.runTargetId) || state.agents[0];
   if (!target) return;
   const visible = state.datasets.filter(d => state.runSuiteFilter === 'all' ? true : d.origin === state.runSuiteFilter);
@@ -1737,7 +1826,7 @@ function renderRunModalBody() {
             <button type="button" class="btn-ghost" style="font-size:11.5px; padding:4px 9px;" onclick="toggleAllRunSuites()">${pickedList.length === state.datasets.length ? (state.lang === 'zh' ? '清空' : 'Clear') : (state.lang === 'zh' ? '全选' : 'All')}</button>
           </div>
         </div>
-        <div style="display:grid; grid-template-columns:1fr; gap:8px; max-height:248px; overflow-y:auto; padding-right:4px;">
+        <div id="run-suite-scroll" style="display:grid; grid-template-columns:1fr; gap:8px; max-height:248px; overflow-y:auto; padding-right:4px;">
           ${visible.map(ds => {
             const picked = state.runSelectedSuites.has(ds.id), isSys = ds.origin === 'system';
             return `
@@ -1796,6 +1885,8 @@ function renderRunModalBody() {
         <button type="button" class="btn-primary" ${pickedList.length === 0 ? 'disabled' : ''} onclick="launchSelectedRun()">${state.lang === 'zh' ? `立即执行评测 (${totalCases} 题) →` : `Run Evaluation (${totalCases}) →`}</button>
       </div>
     </div>`;
+  const nextSuiteList = document.getElementById('run-suite-scroll');
+  if (nextSuiteList && prevTop > 0) nextSuiteList.scrollTop = prevTop;
 }
 
 function pickRunTarget(id) {
@@ -1842,12 +1933,18 @@ async function executeRealRun(agentId, datasetIds, repeatK, graderMode) {
           setTimeout(async () => {
             strip.style.display = 'none'; bar.style.width = '0%';
             await bootstrap();
-            showToast(`${cur.label} ${cur.status.toUpperCase()} · Pass Rate ${cur.summary.pass_rate}%`);
+            const sum = cur.summary || {};
+            const allGood = cur.status === 'completed' && sum.hard_gates_all_pass && Number(sum.pass_rate || 0) >= 90;
+            const zhMsg = cur.status === 'completed'
+              ? `第 ${cur.seq} 次评测完成 · 综合通过率 ${sum.pass_rate}%（${sum.hard_gates_all_pass ? '硬门禁全部通过' : '存在硬门禁拦截'}）`
+              : `第 ${cur.seq} 次评测已结束（状态：${cur.status}）`;
+            const enMsg = `Run #${cur.seq} ${cur.status.toUpperCase()} · Pass Rate ${sum.pass_rate}%`;
+            showToast(state.lang === 'zh' ? zhMsg : enMsg, allGood ? 'success' : 'error');
           }, 450);
         }
       } catch { clearInterval(poll); strip.style.display = 'none'; }
     }, 280);
-  } catch (e) { showToast(e.message); }
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 /* ==================== SUITE INSPECTOR, IMPORT MODAL & TRACE SHEET ==================== */
@@ -1993,8 +2090,8 @@ async function commitCustomImport() {
     closeAllOverlays();
     await bootstrap();
     switchView('datasets');
-    showToast(state.lang === 'zh' ? `已成功导入「${name}」至 PostgreSQL` : `Imported "${name}"`);
-  } catch (e) { showToast(e.message); }
+    showToast(state.lang === 'zh' ? `已成功导入「${name}」至 PostgreSQL` : `Imported "${name}"`, 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 async function commitSystemBind() {
@@ -2007,8 +2104,8 @@ async function commitSystemBind() {
     })));
     closeAllOverlays();
     await bootstrap();
-    showToast(state.lang === 'zh' ? '系统评测集绑定已保存' : 'System bindings updated');
-  } catch (e) { showToast(e.message); }
+    showToast(state.lang === 'zh' ? '系统评测集绑定已保存' : 'System bindings updated', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 async function generateWithEvalAgent() {
@@ -2022,8 +2119,8 @@ async function generateWithEvalAgent() {
     closeAllOverlays();
     await bootstrap();
     switchView('datasets');
-    showToast(state.lang === 'zh' ? `Eval Agent 已生成 ${count} 题并入库` : `Generated ${count} cases`);
-  } catch (e) { showToast(e.message); }
+    showToast(state.lang === 'zh' ? `Eval Agent 已生成 ${count} 题并入库` : `Generated ${count} cases`, 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
 
 function openTraceSheet(idx) {
@@ -2031,7 +2128,8 @@ function openTraceSheet(idx) {
   if (!r) return;
   document.getElementById('sh-id').textContent = `${r.case_id} · ${r.dataset_id}`;
   const st = document.getElementById('sh-status');
-  st.className = `chip ${r.passed ? 'chip-jade' : 'chip-rose'} mono`; st.textContent = r.passed ? 'PASS' : 'FAIL';
+  st.className = `chip ${r.passed ? 'chip-jade' : 'chip-rose'}`;
+  st.textContent = r.passed ? (state.lang === 'zh' ? '通过' : 'PASS') : (state.lang === 'zh' ? '未通过' : 'FAIL');
   document.getElementById('sh-title').textContent = r.case_title;
 
   const spans = r.spans || [];
@@ -2043,10 +2141,10 @@ function openTraceSheet(idx) {
       <div style="padding:12px; border-radius:12px; background:var(--bg-subtle);"><div style="font-size:11px; color:var(--ink-muted);">${t('thTokens')}</div><div class="mono" style="font-size:18px; font-weight:650; margin-top:2px;">${r.total_tokens}</div></div>
     </div>
     <div style="padding:13px 15px; border-radius:12px; background:${r.passed ? 'var(--jade-soft)' : 'var(--rose-soft)'}; color:${r.passed ? 'var(--jade)' : 'var(--rose)'}; font-size:13px; margin-bottom:16px;">
-      <strong>Diagnosis:</strong> ${esc(r.diagnosis)}
+      <strong>${state.lang === 'zh' ? '诊断归因：' : 'Diagnosis:'}</strong> ${esc(r.diagnosis)}
     </div>
-    ${r.answer_preview ? `<div style="padding:12px 14px; border-radius:12px; background:var(--bg-subtle); font-size:12.5px; color:var(--ink-secondary); margin-bottom:18px;"><div style="font-size:11px; font-weight:600; color:var(--ink-muted); margin-bottom:4px;">Answer Preview</div>${esc(r.answer_preview)}</div>` : ''}
-    <div style="font-size:12px; font-weight:650; color:var(--ink-secondary); margin-bottom:10px;">OpenTelemetry Span Waterfall</div>
+    ${r.answer_preview ? `<div style="padding:12px 14px; border-radius:12px; background:var(--bg-subtle); font-size:12.5px; color:var(--ink-secondary); margin-bottom:18px;"><div style="font-size:11px; font-weight:600; color:var(--ink-muted); margin-bottom:4px;">${state.lang === 'zh' ? '回答预览' : 'Answer Preview'}</div>${esc(r.answer_preview)}</div>` : ''}
+    <div style="font-size:12px; font-weight:650; color:var(--ink-secondary); margin-bottom:10px;">${state.lang === 'zh' ? '全链路 Span 耗时瀑布流' : 'OpenTelemetry Span Waterfall'}</div>
     <div style="display:flex; flex-direction:column; gap:10px;">
       ${spans.map(sp => {
         const left = (Number(sp.start_ms || 0) / totalMs) * 100;
@@ -2062,7 +2160,7 @@ function openOverlay(id) { document.getElementById('overlay').classList.add('is-
 function closeAllOverlays() {
   document.getElementById('overlay').classList.remove('is-open');
   document.getElementById('sidebar').classList.remove('is-mobile-open');
-  ['trace-sheet', 'agent-drawer', 'import-modal', 'run-modal', 'suite-modal'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.remove('is-open'); });
+  ['trace-sheet', 'agent-modal', 'import-modal', 'run-modal', 'suite-modal'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.remove('is-open'); });
 }
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllOverlays(); });
 
@@ -2086,9 +2184,17 @@ function animateNumbers() {
 }
 
 let toastTimer;
-function showToast(msg) {
-  const el = document.getElementById('toast'); el.textContent = msg; el.classList.add('is-show');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('is-show'), 2800);
+function showToast(msg, kind = 'info') {
+  const el = document.getElementById('toast');
+  const icon = kind === 'success'
+    ? `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" style="flex-shrink:0;"><circle cx="8" cy="8" r="7" fill="currentColor" opacity="0.16"/><path d="M4.8 8.2L7 10.4L11.4 5.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+    : (kind === 'error'
+      ? `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" style="flex-shrink:0;"><circle cx="8" cy="8" r="7" fill="currentColor" opacity="0.16"/><path d="M8 4.8v3.8M8 11.2h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`
+      : `<span class="dot" style="background:var(--slate-indigo);"></span>`);
+  el.className = `toast is-show ${kind === 'success' ? 'is-success' : (kind === 'error' ? 'is-error' : '')}`;
+  el.innerHTML = `${icon}<span>${esc(msg)}</span>`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('is-show'), kind === 'error' ? 4200 : 3000);
 }
 
 bootstrap();

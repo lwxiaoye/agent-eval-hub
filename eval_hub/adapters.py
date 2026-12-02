@@ -73,7 +73,7 @@ async def resolve_auth_headers(target: AgentTarget, client: httpx.AsyncClient, *
         password = str(cfg.get("login_password") or "").strip()
         if not (login_url and username and password):
             meta["auth_configured"] = False
-            meta["auth_error"] = "login_exchange requires login_url, login_username, and login_password"
+            meta["auth_error"] = "账号登录换签缺少必填项：请填写登录接口地址、用户名和密码"
             return headers, meta
 
         cache_key = f"{target.id}:{login_url}:{username}"
@@ -84,12 +84,12 @@ async def resolve_auth_headers(target: AgentTarget, client: httpx.AsyncClient, *
         else:
             resp = await client.post(login_url, json={"username": username, "password": password})
             if resp.status_code >= 400:
-                meta["auth_error"] = f"Login HTTP {resp.status_code}: {resp.text[:200]}"
+                meta["auth_error"] = f"登录换签失败（HTTP {resp.status_code}）：{resp.text[:160]}"
                 return headers, meta
             data = resp.json()
             token = _extract_nested_token(data, str(cfg.get("token_field") or ""))
             if not token:
-                meta["auth_error"] = "Login succeeded but no token field found in response"
+                meta["auth_error"] = "登录请求已返回成功，但响应中未找到 token 字段"
                 return headers, meta
             _LOGIN_TOKEN_CACHE[cache_key] = (token, now + 600.0)
 
