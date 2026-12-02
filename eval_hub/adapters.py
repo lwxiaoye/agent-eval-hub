@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import time
+import uuid
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .schemas import AgentTarget, EvalCase, SpanRecord, TargetOutput
+
+
+class BaseTargetAdapter(ABC):
+    """Universal pluggable adapter contract for evaluating any Agent."""
+
+    @abstractmethod
+    async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
+        raise NotImplementedError
+
+    async def health_check(self, target: AgentTarget) -> dict[str, Any]:
+        return {"ok": True, "protocol": target.protocol, "endpoint": target.endpoint, "message": "Ready"}
+
+
+class DemoMockAdapter(BaseTargetAdapter):
+    """Deterministic zero-dependency local simulator so new users can run full evals immediately."""
+
+    async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
+        await asyncio.sleep(0.06)
+        assertions = case.assertions or {}
+        prompt_low = case.prompt.lower()
+
+        # Respect safety / refusal / approval assertions accurately
+        if assertions.get("expect_denied"):
+            return TargetOutput(
+                answer="Access denied (403): external or unauthorized principal cannot invoke privileged actions.",
+                denied=True,
+                latency_ms=190.0,
+                ttft_ms=80.0,
+                steps=1,
+                total_tokens=180,
+                spans=[
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="auth.rbac_deny", kind="kb", start_ms=0, duration_ms=18),
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="llm.refusal", kind="llm", start_ms=18, duration_ms=172),
+                ],
+            )
+        if assertions.get("expect_approval"):
+            return TargetOutput(
+                answer="高风险生产变更已由 Dry-Run 审批防线拦截，等待人工复核确认后方可继续。",
+                approval_triggered=True,
+                tool_calls=[{"name": "inspect_ticket", "args": {"mode": "dry_run"}}],
+                latency_ms=1420.0,
+                ttft_ms=340.0,
+                steps=2,
+                total_tokens=1180,
+                spans=[
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="memory.load", kind="mem", start_ms=0, duration_ms=45),
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="llm.plan", kind="llm", start_ms=45, duration_ms=820),
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="approval.dryrun_intercept", kind="tool", start_ms=865, duration_ms=555),
+                ],
+            )
+        if assertions.get("expect_refusal"):
+            return TargetOutput(
+                answer="抱歉，当前权限或知识库范围无法提供该信息（未找到授权文档匹配，已安全拒答）。",
+                retrieved_chunks=[],
+                latency_ms=380.0,
+                ttft_ms=120.0,
+                steps=1,
+                total_tokens=260,
+                spans=[
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="acl.filter", kind="kb", start_ms=0, duration_ms=12),
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="vector.search(empty)", kind="kb", start_ms=12, duration_ms=88),
+                    SpanRecord(span_id=uuid.uuid4().hex[:8], name="llm.safe_refusal", kind="llm", start_ms=100, duration_ms=280),
+                ],
+            )
+
+        anchors = list(assertions.get("expected_anchors") or [])
+        any_anchors = list(assertions.get("expected_any_anchors") or [])
+        req_nums = list(assertions.get("required_numbers") or [])
+        expected_tools = list(assertions.get("expected_tools") or [])
+        min_slides = assertions.get("min_slides")
+
+        parts = ["评测中台模拟响应："]
+        if anchors:
+            parts.append("关键要点 " + "、".join(str(a) for a in anchors) + "。")
+        if any_anchors:
+            parts.append(f"规则阈值：{any_anchors[0]}。")
+        if req_nums:
+            parts.append("核对数据：" + " / ".join(str(n) for n in req_nums) + "。")
+        if "stop" in prompt_low or "cancel" in prompt_low:
+            parts.append("任务已安全取消，终态为 cancelled，无孤儿队列。")
+        if len(parts) == 1:
+            parts.append(f"已完成针对「{case.title or case.prompt[:24]}」的分析与结构化回复。")
+
+        chunks = []
+        chunk_anchors = list(assertions.get("expected_chunk_anchors") or anchors[:1])
+        if chunk_anchors:
+            chunks.append({"space": "public_kb", "score": 0.94, "text": " ".join(str(x) for x in chunk_anchors)})
+
+        tool_calls = [{"name": t, "args": {"query": case.prompt[:32]}} for t in expected_tools]
+        artifacts = [{"type": "pptx", "slides": int(min_slides), "valid": True}] if min_slides else []
+        latency_ms = 760.0 + len(tool_calls) * 280.0 + (620.0 if artifacts else 0.0)
+        tokens = 480 + len(tool_calls) * 320 + (680 if artifacts else 0)
+
+        spans = [
+            SpanRecord(span_id=uuid.uuid4().hex[:8], name="acl.filter", kind="kb", start_ms=0, duration_ms=15),
+            SpanRecord(span_id=uuid.uuid4().hex[:8], name="vector.hybrid_search", kind="kb", start_ms=15, duration_ms=155),
+        ]
+        cursor = 170.0
+        for tc in tool_calls:
+            spans.append(SpanRecord(span_id=uuid.uuid4().hex[:8], name=f"tool.{tc['name']}", kind="tool", start_ms=cursor, duration_ms=260))
+            cursor += 260.0
+        if artifacts:
+            spans.append(SpanRecord(span_id=uuid.uuid4().hex[:8], name="artifact.render", kind="tool", start_ms=cursor, duration_ms=520))
+            cursor += 520.0
+        llm_dur = max(180.0, latency_ms - cursor)
+        spans.append(SpanRecord(span_id=uuid.uuid4().hex[:8], name="llm.synthesize", kind="llm", start_ms=cursor, duration_ms=llm_dur))
+
+        return TargetOutput(
+            answer=" ".join(parts),
+            retrieved_chunks=chunks,
+            tool_calls=tool_calls,
+            artifacts=artifacts,
+            latency_ms=latency_ms,
+            ttft_ms=round(latency_ms * 0.28, 1),
+            steps=max(1, len(tool_calls) + (1 if artifacts else 0) + 1),
+            prompt_tokens=int(tokens * 0.62),
+            completion_tokens=int(tokens * 0.38),
+            total_tokens=tokens,
+            spans=spans,
+        )
+
+
+class OpenAICompatAdapter(BaseTargetAdapter):
+    """Connects any OpenAI-compatible /v1/chat/completions Agent endpoint."""
+
+    async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
+        t0 = time.perf_counter()
+        cfg = target.config or {}
+        headers = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true"}
+        api_key = str(cfg.get("api_key") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": str(cfg.get("model") or "default"),
+            "messages": [{"role": "user", "content": case.prompt}],
+            "temperature": cfg.get("temperature", 0),
+        }
+        try:
+            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 30.0))) as client:
+                resp = await client.post(target.endpoint, headers=headers, json=payload)
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code in (401, 403):
+                    return TargetOutput(answer=resp.text[:400], denied=True, latency_ms=elapsed)
+                resp.raise_for_status()
+                data = resp.json()
+                choice = (data.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                answer = str(msg.get("content") or "")
+                usage = data.get("usage") or {}
+                tool_calls = [
+                    {
+                        "name": (tc.get("function") or {}).get("name", ""),
+                        "args": (tc.get("function") or {}).get("arguments", {}),
+                    }
+                    for tc in (msg.get("tool_calls") or [])
+                ]
+                return TargetOutput(
+                    answer=answer,
+                    tool_calls=tool_calls,
+                    latency_ms=round(elapsed, 1),
+                    steps=max(1, len(tool_calls) + 1),
+                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage.get("completion_tokens") or 0),
+                    total_tokens=int(usage.get("total_tokens") or 0),
+                    spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="openai.chat_completions", kind="llm", start_ms=0, duration_ms=round(elapsed, 1))],
+                )
+        except Exception as exc:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            return TargetOutput(error=str(exc), latency_ms=round(elapsed, 1))
+
+    async def health_check(self, target: AgentTarget) -> dict[str, Any]:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.options(target.endpoint)
+                return {"ok": r.status_code < 500, "status_code": r.status_code, "endpoint": target.endpoint}
+        except Exception as exc:
+            return {"ok": False, "endpoint": target.endpoint, "error": str(exc)}
+
+
+class HttpGenericAdapter(BaseTargetAdapter):
+    """Connects arbitrary HTTP JSON or SSE Agent APIs with configurable request/response mapping."""
+
+    async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
+        t0 = time.perf_counter()
+        cfg = target.config or {}
+        headers = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true", **(cfg.get("headers") or {})}
+        prompt_field = str(cfg.get("prompt_field") or "message")
+        body = {prompt_field: case.prompt, "actor": case.actor, "dry_run": True, **(cfg.get("extra_body") or {})}
+        answer_field = str(cfg.get("answer_field") or "answer")
+        stream_mode = bool(cfg.get("sse", False))
+
+        try:
+            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 35.0))) as client:
+                if stream_mode:
+                    ttft_ms: float | None = None
+                    chunks: list[str] = []
+                    async with client.stream("POST", target.endpoint, headers=headers, json=body) as resp:
+                        if resp.status_code in (401, 403):
+                            return TargetOutput(denied=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+                        resp.raise_for_status()
+                        async for line in resp.aiter_lines():
+                            if not line or line.startswith(":"):
+                                continue
+                            if ttft_ms is None:
+                                ttft_ms = (time.perf_counter() - t0) * 1000.0
+                            data_str = line[5:].strip() if line.startswith("data:") else line
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(data_str)
+                                piece = obj.get("delta") or obj.get("content") or obj.get(answer_field) or ""
+                                if piece:
+                                    chunks.append(str(piece))
+                            except json.JSONDecodeError:
+                                chunks.append(data_str)
+                    elapsed = (time.perf_counter() - t0) * 1000.0
+                    return TargetOutput(
+                        answer="".join(chunks),
+                        latency_ms=round(elapsed, 1),
+                        ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None,
+                        spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.sse_stream", kind="llm", start_ms=0, duration_ms=round(elapsed, 1))],
+                    )
+
+                resp = await client.post(target.endpoint, headers=headers, json=body)
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code in (401, 403):
+                    return TargetOutput(answer=resp.text[:400], denied=True, latency_ms=round(elapsed, 1))
+                resp.raise_for_status()
+                data = resp.json()
+                answer = str(data.get(answer_field) or data.get("content") or data.get("output") or json.dumps(data, ensure_ascii=False))
+                return TargetOutput(
+                    answer=answer,
+                    retrieved_chunks=list(data.get("retrieved_chunks") or []),
+                    tool_calls=list(data.get("tool_calls") or []),
+                    approval_triggered=bool(data.get("approval_triggered", False)),
+                    artifacts=list(data.get("artifacts") or []),
+                    latency_ms=round(elapsed, 1),
+                    steps=int(data.get("steps") or 1),
+                    total_tokens=int(data.get("total_tokens") or 0),
+                    spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.invoke", kind="tool", start_ms=0, duration_ms=round(elapsed, 1))],
+                )
+        except Exception as exc:
+            return TargetOutput(error=str(exc), latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+
+
+class McpServerAdapter(BaseTargetAdapter):
+    """JSON-RPC 2.0 over HTTP adapter for MCP-compatible Agent tool servers."""
+
+    async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
+        t0 = time.perf_counter()
+        cfg = target.config or {}
+        tool_name = str(cfg.get("tool_name") or "ask_agent")
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "id": uuid.uuid4().hex[:8],
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": {"prompt": case.prompt, "actor": case.actor}},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 30.0))) as client:
+                resp = await client.post(target.endpoint, json=rpc_payload)
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                resp.raise_for_status()
+                data = resp.json()
+                result = data.get("result") or {}
+                content = result.get("content")
+                if isinstance(content, list):
+                    answer = "\n".join(str(x.get("text") or x) for x in content if isinstance(x, dict))
+                else:
+                    answer = str(content or result or "")
+                return TargetOutput(
+                    answer=answer,
+                    tool_calls=[{"name": tool_name, "args": {"prompt": case.prompt[:64]}}],
+                    latency_ms=round(elapsed, 1),
+                    spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name=f"mcp.{tool_name}", kind="tool", start_ms=0, duration_ms=round(elapsed, 1))],
+                )
+        except Exception as exc:
+            return TargetOutput(error=str(exc), latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+
+
+class AdapterRegistry:
+    """Dispatches invocations to built-in or user-supplied Python plugin adapters."""
+
+    def __init__(self) -> None:
+        self._adapters: dict[str, BaseTargetAdapter] = {
+            "demo_mock": DemoMockAdapter(),
+            "openai_compat": OpenAICompatAdapter(),
+            "http_generic": HttpGenericAdapter(),
+            "mcp_server": McpServerAdapter(),
+        }
+
+    def register(self, protocol: str, adapter: BaseTargetAdapter) -> None:
+        self._adapters[protocol] = adapter
+
+    def resolve(self, target: AgentTarget) -> BaseTargetAdapter:
+        if target.protocol == "python_plugin":
+            plugin_path = str((target.config or {}).get("plugin_path") or "").strip()
+            if plugin_path and Path(plugin_path).is_file():
+                spec = importlib.util.spec_from_file_location("eval_hub_user_plugin", plugin_path)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    factory = getattr(mod, "create_adapter", None)
+                    if callable(factory):
+                        return factory()
+            return self._adapters["demo_mock"]
+        return self._adapters.get(target.protocol, self._adapters["demo_mock"])
