@@ -1377,7 +1377,13 @@ function pickProto(btn, code) {
 async function testAgentConn(id) {
   try {
     const r = await api(`/api/agents/${id}/test`, { method: 'POST' });
-    showToast(r.ok ? `Connectivity OK (${r.endpoint || id})` : `Unreachable: ${r.error || 'failed'}`);
+    if (r.ok) {
+      const code = r.status_code ? `HTTP ${r.status_code}` : 'OK';
+      const ms = r.latency_ms ? ` · ${r.latency_ms}ms` : '';
+      showToast(`Connected (${code}${ms}) · ${r.endpoint || id}`);
+    } else {
+      showToast(`Unreachable: ${r.error || ('HTTP ' + r.status_code)}`);
+    }
   } catch (e) { showToast(e.message); }
 }
 

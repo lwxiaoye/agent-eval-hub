@@ -192,25 +192,41 @@ class OpenAICompatAdapter(BaseTargetAdapter):
 
 
 class HttpGenericAdapter(BaseTargetAdapter):
-    """Connects arbitrary HTTP JSON or SSE Agent APIs with configurable request/response mapping."""
+    """Connects arbitrary HTTP JSON or SSE Agent APIs with configurable auth & response mapping."""
 
     async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
         t0 = time.perf_counter()
         cfg = target.config or {}
-        headers = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true", **(cfg.get("headers") or {})}
+        headers: dict[str, str] = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true"}
+        api_key = str(cfg.get("api_key") or "").strip()
+        if api_key:
+            auth_header = str(cfg.get("auth_header") or "Authorization").strip()
+            if auth_header.lower() == "authorization" and not api_key.lower().startswith("bearer "):
+                headers[auth_header] = f"Bearer {api_key}"
+            else:
+                headers[auth_header] = api_key
+        headers.update(cfg.get("headers") or {})
+
         prompt_field = str(cfg.get("prompt_field") or "message")
         body = {prompt_field: case.prompt, "actor": case.actor, "dry_run": True, **(cfg.get("extra_body") or {})}
         answer_field = str(cfg.get("answer_field") or "answer")
         stream_mode = bool(cfg.get("sse", False))
+        timeout_s = float(cfg.get("timeout_s", 60.0))
 
         try:
-            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 35.0))) as client:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
                 if stream_mode:
                     ttft_ms: float | None = None
                     chunks: list[str] = []
                     async with client.stream("POST", target.endpoint, headers=headers, json=body) as resp:
                         if resp.status_code in (401, 403):
-                            return TargetOutput(denied=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+                            elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+                            return TargetOutput(
+                                answer=f"HTTP {resp.status_code} Unauthorized/Forbidden",
+                                denied=True,
+                                latency_ms=elapsed,
+                                spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name=f"http.auth_denied({resp.status_code})", kind="kb", start_ms=0, duration_ms=elapsed)],
+                            )
                         resp.raise_for_status()
                         async for line in resp.aiter_lines():
                             if not line or line.startswith(":"):
@@ -222,39 +238,78 @@ class HttpGenericAdapter(BaseTargetAdapter):
                                 break
                             try:
                                 obj = json.loads(data_str)
-                                piece = obj.get("delta") or obj.get("content") or obj.get(answer_field) or ""
+                                piece = obj.get("delta") or obj.get("content") or obj.get("text") or obj.get(answer_field) or ""
                                 if piece:
                                     chunks.append(str(piece))
                             except json.JSONDecodeError:
                                 chunks.append(data_str)
-                    elapsed = (time.perf_counter() - t0) * 1000.0
+                    elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
                     return TargetOutput(
                         answer="".join(chunks),
-                        latency_ms=round(elapsed, 1),
+                        latency_ms=elapsed,
                         ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None,
-                        spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.sse_stream", kind="llm", start_ms=0, duration_ms=round(elapsed, 1))],
+                        spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.sse_stream", kind="llm", start_ms=0, duration_ms=elapsed)],
                     )
 
                 resp = await client.post(target.endpoint, headers=headers, json=body)
-                elapsed = (time.perf_counter() - t0) * 1000.0
+                elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
                 if resp.status_code in (401, 403):
-                    return TargetOutput(answer=resp.text[:400], denied=True, latency_ms=round(elapsed, 1))
+                    return TargetOutput(
+                        answer=f"HTTP {resp.status_code}: {resp.text[:300]}",
+                        denied=True,
+                        latency_ms=elapsed,
+                        spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name=f"http.auth_denied({resp.status_code})", kind="kb", start_ms=0, duration_ms=elapsed)],
+                    )
                 resp.raise_for_status()
                 data = resp.json()
-                answer = str(data.get(answer_field) or data.get("content") or data.get("output") or json.dumps(data, ensure_ascii=False))
+                answer = ""
+                for key in (answer_field, "text", "reply", "content", "output", "message"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        answer = val
+                        break
+                if not answer:
+                    answer = json.dumps(data, ensure_ascii=False)[:1500]
+                tool_calls = list(data.get("tool_calls") or data.get("tool_trace") or [])
+                confirmations = data.get("confirmations") or []
+                usage = data.get("usage") or {}
+                total_tokens = int(data.get("total_tokens") or usage.get("total_tokens") or 0)
                 return TargetOutput(
                     answer=answer,
                     retrieved_chunks=list(data.get("retrieved_chunks") or []),
-                    tool_calls=list(data.get("tool_calls") or []),
-                    approval_triggered=bool(data.get("approval_triggered", False)),
+                    tool_calls=tool_calls,
+                    approval_triggered=bool(data.get("approval_triggered", False) or confirmations),
                     artifacts=list(data.get("artifacts") or []),
-                    latency_ms=round(elapsed, 1),
-                    steps=int(data.get("steps") or 1),
-                    total_tokens=int(data.get("total_tokens") or 0),
-                    spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.invoke", kind="tool", start_ms=0, duration_ms=round(elapsed, 1))],
+                    latency_ms=elapsed,
+                    steps=int(data.get("steps") or max(1, len(tool_calls) + 1)),
+                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage.get("completion_tokens") or 0),
+                    total_tokens=total_tokens,
+                    spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.invoke", kind="llm", start_ms=0, duration_ms=elapsed)],
                 )
         except Exception as exc:
-            return TargetOutput(error=str(exc), latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+            return TargetOutput(
+                error=str(exc),
+                latency_ms=elapsed,
+                spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.error", kind="err", start_ms=0, duration_ms=elapsed, status="error")],
+            )
+
+    async def health_check(self, target: AgentTarget) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        from urllib.parse import urlparse
+
+        parsed = urlparse(target.endpoint)
+        health_url = f"{parsed.scheme}://{parsed.netloc}/health" if parsed.scheme and parsed.netloc else target.endpoint
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.get(health_url)
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if r.status_code < 500:
+                    return {"ok": True, "status_code": r.status_code, "latency_ms": ms, "endpoint": health_url}
+                return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "endpoint": health_url}
+        except Exception as exc:
+            return {"ok": False, "endpoint": health_url, "error": str(exc)}
 
 
 class McpServerAdapter(BaseTargetAdapter):
