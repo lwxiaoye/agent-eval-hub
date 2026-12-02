@@ -56,7 +56,7 @@ python scripts/run_eval.py --agent rag-enterprise --suites sys-rag-core,sys-agen
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│                   Atelier Web UI (瓷白 / 曜石 · 中文 / EN)             │
+│        React 19 + TypeScript + Vite 前端工作台 (瓷白 / 曜石 · 中文 / EN)   │
 │   效能总览 · 评测集中心(系统+自定义导入) · 版本对比 · Span 诊断 · 接入管理   │
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │ REST API (/api/*)

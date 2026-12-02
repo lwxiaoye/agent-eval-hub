@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .adapters import AdapterRegistry
@@ -26,7 +27,8 @@ from .schemas import (
 from .scorers import BinaryLLMJudge
 from .seeds import ensure_default_seeds
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+LEGACY_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
 class DatasetBindRequest(BaseModel):
@@ -92,13 +94,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if authorization != expected:
             raise HTTPException(status_code=403, detail="Admin bearer token required")
 
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
     # ------------------------- UI & Health -------------------------
     @app.get("/", include_in_schema=False)
     async def index():
-        index_file = WEB_DIR / "index.html"
-        if not index_file.is_file():
-            return {"name": "Agent Eval Hub", "status": "ok"}
-        return FileResponse(index_file)
+        dist_index = FRONTEND_DIST / "index.html"
+        if dist_index.is_file():
+            return FileResponse(dist_index)
+        legacy_index = LEGACY_WEB_DIR / "index.html"
+        if legacy_index.is_file():
+            return FileResponse(legacy_index)
+        return {"name": "Agent Eval Hub", "status": "ok"}
 
     @app.get("/api/health")
     async def health():
