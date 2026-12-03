@@ -380,6 +380,7 @@ export default function App() {
               runs={allRuns}
               agents={agents}
               onCompareRuns={(baseId, curId) => void handleCompareRuns(baseId, curId)}
+              onToast={showToast}
             />
           )}
           {view === 'traces' && (
@@ -387,8 +388,10 @@ export default function App() {
               lang={lang}
               run={activeRun}
               diagnosis={activeDiag}
+              judges={judges}
               onRunDiagnose={() => void handleDiagnose()}
               onInspectTrace={(r) => setInspectTrace(r)}
+              onToast={showToast}
             />
           )}
           {view === 'review' && (
@@ -412,6 +415,7 @@ export default function App() {
             <AgentsView
               lang={lang}
               agents={agents}
+              datasets={datasets}
               onOpenNew={() => setAgentModalState({ open: true, agent: null, error: null })}
               onEditAgent={(a) => setAgentModalState({ open: true, agent: a, error: null })}
               onTestConn={(a) => void handleTestAgent(a)}
@@ -419,6 +423,8 @@ export default function App() {
                 void handleSelectAgent(id);
                 setView('overview');
               }}
+              onRefreshAll={() => refreshAll(activeAgent?.id)}
+              onToast={showToast}
             />
           )}
         </main>
@@ -481,6 +487,11 @@ export default function App() {
           onClose={() => setInspectSuite(null)}
           onBind={(id) => void handleBindDataset(id)}
           onRun={(dsId) => activeAgent && void handleExecuteRun(activeAgent.id, [dsId], 1, 'rules')}
+          onUpdated={(updatedDs) => {
+            setInspectSuite(updatedDs);
+            setDatasets((prev) => prev.map((d) => (d.id === updatedDs.id ? updatedDs : d)));
+          }}
+          onToast={showToast}
         />
       )}
 

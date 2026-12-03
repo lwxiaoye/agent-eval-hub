@@ -7,10 +7,13 @@ import type {
   DatasetInfo,
   DiagnoseResponse,
   EvalRunInfo,
+  EvalScheduleInfo,
   HealthResponse,
   IngestedTraceInfo,
   JudgeScoreType,
   JudgeTemplateInfo,
+  OnlineEvalRuleInfo,
+  PairwiseCompareResponse,
   ProtocolType,
   RunDiffResponse,
   RunStatusResponse,
@@ -137,4 +140,51 @@ export const evalApi = {
 
   listIngestedTraces: (limit = 50) =>
     request<{ items: IngestedTraceInfo[] }>(`/api/otel/traces?limit=${limit}`),
+
+  addDatasetCase: (
+    datasetId: string,
+    payload: { id?: string; title?: string; dimension?: string; actor?: string; prompt: string; expected_summary?: string; hard_gate?: boolean; assertions?: Record<string, unknown> },
+  ) => request<DatasetInfo>(`/api/datasets/${datasetId}/cases`, { method: 'POST', body: JSON.stringify(payload) }),
+  updateDatasetCase: (
+    datasetId: string,
+    caseId: string,
+    payload: { title?: string; prompt?: string; expected_summary?: string; hard_gate?: boolean },
+  ) => request<DatasetInfo>(`/api/datasets/${datasetId}/cases/${encodeURIComponent(caseId)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteDatasetCase: (datasetId: string, caseId: string) =>
+    request<DatasetInfo>(`/api/datasets/${datasetId}/cases/${encodeURIComponent(caseId)}`, { method: 'DELETE' }),
+
+  pairwiseCompareRuns: (runId: string, baselineId?: string) => {
+    const qs = baselineId ? `?baseline_id=${encodeURIComponent(baselineId)}` : '';
+    return request<PairwiseCompareResponse>(`/api/runs/${runId}/pairwise${qs}`, { method: 'POST' });
+  },
+
+  listOnlineRules: () => request<{ items: OnlineEvalRuleInfo[] }>('/api/online-rules'),
+  createOnlineRule: (payload: {
+    name: string;
+    service_name: string;
+    sample_rate: number;
+    judge_template_id: string;
+    auto_enqueue_on_fail: boolean;
+    webhook_url: string;
+    enabled?: boolean;
+  }) => request<OnlineEvalRuleInfo>('/api/online-rules', { method: 'POST', body: JSON.stringify(payload) }),
+  updateOnlineRule: (id: string, payload: Partial<OnlineEvalRuleInfo>) =>
+    request<OnlineEvalRuleInfo>(`/api/online-rules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteOnlineRule: (id: string) => request<{ deleted: boolean }>(`/api/online-rules/${id}`, { method: 'DELETE' }),
+
+  listSchedules: () => request<{ items: EvalScheduleInfo[] }>('/api/schedules'),
+  createSchedule: (payload: {
+    name: string;
+    agent_id: string;
+    dataset_ids: string[];
+    interval_minutes: number;
+    repeat_k?: number;
+    grader_mode?: 'rules' | 'hybrid';
+    webhook_url?: string;
+    alert_on_fail_only?: boolean;
+  }) => request<EvalScheduleInfo>('/api/schedules', { method: 'POST', body: JSON.stringify(payload) }),
+  updateSchedule: (id: string, payload: Partial<EvalScheduleInfo>) =>
+    request<EvalScheduleInfo>(`/api/schedules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteSchedule: (id: string) => request<{ deleted: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
+  triggerSchedule: (id: string) => request<EvalRunInfo>(`/api/schedules/${id}/trigger`, { method: 'POST' }),
 };

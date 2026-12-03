@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import random
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -15,6 +16,77 @@ import httpx
 from .schemas import AgentTarget, EvalCase, SpanRecord, TargetOutput
 
 _LOGIN_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+_RATE_LIMITERS: dict[str, "AsyncRateLimiter"] = {}
+_RETRYABLE_STATUS = {429, 502, 503, 504}
+
+
+class AsyncRateLimiter:
+    """Per-agent lightweight token-bucket QPS limiter."""
+
+    def __init__(self, qps: float) -> None:
+        self.interval = 1.0 / max(0.1, float(qps))
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            if now < self._next_allowed:
+                await asyncio.sleep(self._next_allowed - now)
+                now = time.monotonic()
+            self._next_allowed = now + self.interval
+
+
+async def _acquire_rate_limit(target: AgentTarget) -> None:
+    qps = (target.config or {}).get("qps_limit")
+    if not qps:
+        return
+    try:
+        qps_f = float(qps)
+    except (TypeError, ValueError):
+        return
+    if qps_f <= 0:
+        return
+    key = f"{target.id}:{qps_f}"
+    limiter = _RATE_LIMITERS.get(key)
+    if limiter is None:
+        limiter = AsyncRateLimiter(qps_f)
+        _RATE_LIMITERS[key] = limiter
+    await limiter.acquire()
+
+
+async def _post_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any],
+    max_retries: int = 2,
+    base_delay: float = 0.4,
+) -> httpx.Response:
+    """POST with exponential backoff + jitter for 429/5xx and transient network errors."""
+    last_exc: Exception | None = None
+    for attempt in range(max(0, max_retries) + 1):
+        try:
+            resp = await client.post(url, headers=headers, json=json_body)
+            if resp.status_code not in _RETRYABLE_STATUS or attempt >= max_retries:
+                return resp
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after:
+                try:
+                    delay = min(10.0, float(retry_after))
+                except ValueError:
+                    delay = base_delay * (2**attempt)
+            else:
+                delay = base_delay * (2**attempt) + random.uniform(0, 0.2)
+            await asyncio.sleep(delay)
+        except httpx.TransportError as exc:
+            last_exc = exc
+            if attempt >= max_retries:
+                raise
+            await asyncio.sleep(base_delay * (2**attempt) + random.uniform(0, 0.2))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _extract_nested_token(data: Any, field: str = "") -> str:
@@ -318,7 +390,14 @@ class OpenAICompatAdapter(BaseTargetAdapter):
                         "messages": messages,
                         "temperature": cfg.get("temperature", 0),
                     }
-                    resp = await client.post(target.endpoint, headers=headers, json=payload)
+                    await _acquire_rate_limit(target)
+                    resp = await _post_with_retry(
+                        client,
+                        target.endpoint,
+                        headers=headers,
+                        json_body=payload,
+                        max_retries=int(cfg.get("max_retries", 2)),
+                    )
                     turn_dur = round((time.perf_counter() - t0) * 1000.0 - turn_start_ms, 1)
                     if resp.status_code in (401, 403):
                         elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -465,7 +544,14 @@ class HttpGenericAdapter(BaseTargetAdapter):
                         spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.sse_stream", kind="llm", start_ms=0, duration_ms=elapsed)],
                     )
 
-                resp = await client.post(target.endpoint, headers=headers, json=body)
+                await _acquire_rate_limit(target)
+                resp = await _post_with_retry(
+                    client,
+                    target.endpoint,
+                    headers=headers,
+                    json_body=body,
+                    max_retries=int(cfg.get("max_retries", 2)),
+                )
                 elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
                 if resp.status_code in (401, 403):
                     return TargetOutput(

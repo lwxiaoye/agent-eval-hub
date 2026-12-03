@@ -4,22 +4,26 @@ import csv
 import io
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select
 
+from .crypto import SecretCipher
 from .db import (
     AgentTargetRow,
     AnnotationRow,
     Database,
     DatasetBindingRow,
     DatasetRow,
+    DatasetSnapshotRow,
     EvalCaseRow,
     EvalResultRow,
     EvalRunRow,
+    EvalScheduleRow,
     IngestedTraceRow,
     JudgeTemplateRow,
+    OnlineEvalRuleRow,
 )
 from .pricing import estimate_cost_usd
 from .schemas import (
@@ -35,12 +39,19 @@ from .schemas import (
     DatasetInfo,
     EvalCase,
     EvalCaseInput,
+    EvalCaseUpdate,
     EvalResultRecord,
     EvalRunInfo,
+    EvalScheduleCreate,
+    EvalScheduleInfo,
+    EvalScheduleUpdate,
     IngestedTraceInfo,
     JudgeTemplateCreate,
     JudgeTemplateInfo,
     JudgeTemplateUpdate,
+    OnlineEvalRuleCreate,
+    OnlineEvalRuleInfo,
+    OnlineEvalRuleUpdate,
     PromoteToDatasetRequest,
     RunDiffItem,
     RunDiffResponse,
@@ -63,8 +74,9 @@ def _short_id(prefix: str) -> str:
 class EvalRepository:
     """PostgreSQL-backed CRUD & analytics repository for Agent Eval Hub."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, cipher: SecretCipher | None = None) -> None:
         self.db = db
+        self.cipher = cipher or SecretCipher("")
 
     # ------------------------- Agents -------------------------
     def list_agents(self) -> list[AgentTarget]:
@@ -92,7 +104,7 @@ class EvalRepository:
                     protocol=payload.protocol,
                     endpoint=payload.endpoint.strip(),
                     description=payload.description.strip(),
-                    config=dict(payload.config),
+                    config=self.cipher.encrypt_config(dict(payload.config)),
                     status="online",
                     created_at=_utc_now(),
                 )
@@ -104,7 +116,7 @@ class EvalRepository:
                 row.protocol = payload.protocol
                 row.endpoint = payload.endpoint.strip()
                 row.description = payload.description.strip()
-                row.config = dict(payload.config)
+                row.config = self.cipher.encrypt_config(dict(payload.config))
             s.flush()
 
             for ds_id in payload.default_dataset_ids:
@@ -141,7 +153,7 @@ class EvalRepository:
             if payload.description is not None:
                 row.description = payload.description.strip()
             if payload.config is not None:
-                merged = dict(row.config or {})
+                merged = self.cipher.decrypt_config(dict(row.config or {}))
                 incoming = dict(payload.config)
                 # Preserve existing secret fields when caller leaves them blank during edit
                 for secret_key in ("api_key", "login_password"):
@@ -153,7 +165,7 @@ class EvalRepository:
                 if merged.get("auth_type") == "none":
                     merged.pop("api_key", None)
                     merged.pop("login_password", None)
-                row.config = merged
+                row.config = self.cipher.encrypt_config(merged)
 
             if payload.dataset_ids is not None:
                 existing_rows = s.scalars(
@@ -378,6 +390,137 @@ class EvalRepository:
             s.delete(row)
             s.commit()
             return True
+
+    @staticmethod
+    def _bump_version(ver: str) -> str:
+        raw = (ver or "v1.0").strip().lstrip("vV")
+        parts = raw.split(".")
+        try:
+            major = int(parts[0])
+            minor = int(parts[1]) if len(parts) > 1 else 0
+            return f"v{major}.{minor + 1}"
+        except ValueError:
+            return "v1.1"
+
+    def _save_dataset_snapshot(self, s, ds_row: DatasetRow) -> None:
+        cases = s.scalars(
+            select(EvalCaseRow)
+            .where(EvalCaseRow.dataset_id == ds_row.id)
+            .order_by(EvalCaseRow.sort_order.asc(), EvalCaseRow.id.asc())
+        ).all()
+        s.add(
+            DatasetSnapshotRow(
+                id=_short_id("snap"),
+                dataset_id=ds_row.id,
+                version=ds_row.version,
+                case_count=len(cases),
+                cases_snapshot=[self._to_case(c).model_dump(mode="json") for c in cases],
+                created_at=_utc_now(),
+            )
+        )
+
+    def list_dataset_snapshots(self, dataset_id: str) -> list[dict[str, Any]]:
+        with self.db.session() as s:
+            rows = s.scalars(
+                select(DatasetSnapshotRow)
+                .where(DatasetSnapshotRow.dataset_id == dataset_id)
+                .order_by(DatasetSnapshotRow.created_at.desc())
+            ).all()
+            return [
+                {
+                    "id": r.id,
+                    "dataset_id": r.dataset_id,
+                    "version": r.version,
+                    "case_count": int(r.case_count),
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in rows
+            ]
+
+    def add_dataset_case(self, dataset_id: str, payload: EvalCaseInput) -> DatasetInfo | None:
+        with self.db.session() as s:
+            ds_row = s.get(DatasetRow, dataset_id)
+            if ds_row is None or ds_row.origin == "system":
+                return None
+            existing_count = s.scalar(select(func.count(EvalCaseRow.id)).where(EvalCaseRow.dataset_id == dataset_id)) or 0
+            cid = (payload.id or f"C{int(existing_count) + 1:02d}").strip()
+            pk_id = cid if cid.startswith(dataset_id + ":") else f"{dataset_id}:{cid}"
+            if s.get(EvalCaseRow, pk_id) is not None:
+                pk_id = f"{dataset_id}:{cid}-{uuid.uuid4().hex[:4]}"
+            s.add(
+                EvalCaseRow(
+                    id=pk_id,
+                    dataset_id=dataset_id,
+                    title=payload.title.strip() or payload.prompt[:42],
+                    dimension=payload.dimension or "custom",
+                    actor=payload.actor or "user",
+                    prompt=payload.prompt.strip(),
+                    turns=list(payload.turns or []),
+                    expected_summary=payload.expected_summary.strip(),
+                    gate_label=payload.gate_label or "Anchor Match",
+                    hard_gate=bool(payload.hard_gate),
+                    assertions=dict(payload.assertions),
+                    extra_metadata=dict(payload.metadata),
+                    sort_order=int(existing_count),
+                )
+            )
+            ds_row.version = self._bump_version(ds_row.version)
+            ds_row.updated_at = _utc_now()
+            s.flush()
+            self._save_dataset_snapshot(s, ds_row)
+            s.commit()
+        return self.get_dataset(dataset_id)
+
+    def update_dataset_case(self, dataset_id: str, case_id: str, payload: EvalCaseUpdate) -> DatasetInfo | None:
+        with self.db.session() as s:
+            ds_row = s.get(DatasetRow, dataset_id)
+            if ds_row is None or ds_row.origin == "system":
+                return None
+            pk_id = case_id if case_id.startswith(dataset_id + ":") else f"{dataset_id}:{case_id}"
+            row = s.get(EvalCaseRow, pk_id) or s.get(EvalCaseRow, case_id)
+            if row is None or row.dataset_id != dataset_id:
+                return None
+            if payload.title is not None:
+                row.title = payload.title.strip()
+            if payload.dimension is not None:
+                row.dimension = payload.dimension.strip()
+            if payload.actor is not None:
+                row.actor = payload.actor.strip()
+            if payload.prompt is not None:
+                row.prompt = payload.prompt.strip()
+            if payload.turns is not None:
+                row.turns = list(payload.turns)
+            if payload.expected_summary is not None:
+                row.expected_summary = payload.expected_summary.strip()
+            if payload.gate_label is not None:
+                row.gate_label = payload.gate_label.strip()
+            if payload.hard_gate is not None:
+                row.hard_gate = bool(payload.hard_gate)
+            if payload.assertions is not None:
+                row.assertions = dict(payload.assertions)
+            ds_row.version = self._bump_version(ds_row.version)
+            ds_row.updated_at = _utc_now()
+            s.flush()
+            self._save_dataset_snapshot(s, ds_row)
+            s.commit()
+        return self.get_dataset(dataset_id)
+
+    def delete_dataset_case(self, dataset_id: str, case_id: str) -> DatasetInfo | None:
+        with self.db.session() as s:
+            ds_row = s.get(DatasetRow, dataset_id)
+            if ds_row is None or ds_row.origin == "system":
+                return None
+            pk_id = case_id if case_id.startswith(dataset_id + ":") else f"{dataset_id}:{case_id}"
+            row = s.get(EvalCaseRow, pk_id) or s.get(EvalCaseRow, case_id)
+            if row is None or row.dataset_id != dataset_id:
+                return None
+            s.delete(row)
+            ds_row.version = self._bump_version(ds_row.version)
+            ds_row.updated_at = _utc_now()
+            s.flush()
+            self._save_dataset_snapshot(s, ds_row)
+            s.commit()
+        return self.get_dataset(dataset_id)
 
     def parse_import_cases(self, raw_text: str, filename: str = "") -> list[EvalCaseInput]:
         text = raw_text.strip()
@@ -1220,7 +1363,112 @@ class EvalRepository:
             "traces_ingested": len(grouped),
             "spans_ingested": ingested_span_count,
             "eval_results_enriched": enriched_results,
+            "trace_ids": list(grouped.keys()),
         }
+
+    def get_ingested_trace(self, trace_id: str) -> IngestedTraceInfo | None:
+        with self.db.session() as s:
+            r = s.get(IngestedTraceRow, trace_id)
+            if r is None:
+                return None
+            return self._to_ingested_trace(r)
+
+    def update_ingested_trace_eval(self, trace_id: str, scores: list[ScoreItem], passed: bool) -> None:
+        with self.db.session() as s:
+            r = s.get(IngestedTraceRow, trace_id)
+            if r is None:
+                return
+            r.online_scores = [sc.model_dump() for sc in scores]
+            r.online_passed = bool(passed)
+            s.commit()
+
+    def enqueue_online_trace_for_review(
+        self,
+        trace: IngestedTraceInfo,
+        *,
+        prompt: str,
+        answer: str,
+        scores: list[ScoreItem],
+        diagnosis: str,
+    ) -> str:
+        """Push a low-scoring production OTLP trace directly into the Human Review Queue."""
+        with self.db.session() as s:
+            agent_id = trace.agent_id
+            if not agent_id or s.get(AgentTargetRow, agent_id) is None:
+                first_agent = s.scalars(select(AgentTargetRow.id).limit(1)).first()
+                agent_id = first_agent or "online-prod"
+                if s.get(AgentTargetRow, agent_id) is None:
+                    s.add(
+                        AgentTargetRow(
+                            id=agent_id,
+                            name="Production Online Traffic",
+                            short_name="线上流量",
+                            avatar="ON",
+                            protocol="http_generic",
+                            endpoint="otlp://ingested",
+                            description="Auto-created target for online OTLP evaluation.",
+                            config={},
+                            status="online",
+                            created_at=_utc_now(),
+                        )
+                    )
+                    s.flush()
+
+            online_run_id = f"online-{agent_id}"
+            run_row = s.get(EvalRunRow, online_run_id)
+            if run_row is None:
+                run_row = EvalRunRow(
+                    id=online_run_id,
+                    seq=0,
+                    agent_id=agent_id,
+                    dataset_ids=["online-otlp"],
+                    status="completed",
+                    progress=100.0,
+                    current_step="Online Production Monitoring",
+                    repeat_k=1,
+                    grader_mode="hybrid",
+                    judge_template_ids=[],
+                    label="线上自动评测",
+                    summary=RunSummary().model_dump(),
+                    created_at=_utc_now(),
+                    finished_at=_utc_now(),
+                )
+                s.add(run_row)
+                s.flush()
+
+            res_id = f"onl-{trace.trace_id[:16]}"
+            existing = s.get(EvalResultRow, res_id)
+            if existing is None:
+                s.add(
+                    EvalResultRow(
+                        id=res_id,
+                        run_id=online_run_id,
+                        dataset_id=f"otlp:{trace.service_name}",
+                        case_id=trace.case_id or f"OTLP-{trace.trace_id[:8]}",
+                        case_title=f"[线上告警] {trace.root_span_name or trace.service_name}",
+                        dimension="线上评测",
+                        passed=False,
+                        hard_gate_passed=False,
+                        pass_at_k=0.0,
+                        pass_pow_k=0.0,
+                        latency_ms=trace.total_duration_ms,
+                        steps=max(1, len(trace.spans)),
+                        total_tokens=trace.total_tokens,
+                        estimated_cost_usd=trace.estimated_cost_usd,
+                        failure_category="online_eval_fail",
+                        diagnosis=diagnosis,
+                        prompt=prompt,
+                        answer_preview=answer[:600],
+                        full_answer=answer,
+                        scores=[sc.model_dump() for sc in scores],
+                        spans=[sp.model_dump() for sp in trace.spans],
+                    )
+                )
+            else:
+                existing.diagnosis = diagnosis
+                existing.scores = [sc.model_dump() for sc in scores]
+            s.commit()
+            return res_id
 
     def list_ingested_traces(
         self,
@@ -1239,30 +1487,223 @@ class EvalRepository:
             if run_id:
                 stmt = stmt.where(IngestedTraceRow.run_id == run_id)
             rows = s.scalars(stmt).all()
-            return [
-                IngestedTraceInfo(
-                    trace_id=r.trace_id,
-                    service_name=r.service_name,
-                    agent_id=r.agent_id,
-                    run_id=r.run_id,
-                    case_id=r.case_id,
-                    session_id=r.session_id,
-                    user_id=r.user_id,
-                    root_span_name=r.root_span_name,
-                    status=r.status,
-                    total_duration_ms=float(r.total_duration_ms),
-                    total_tokens=int(r.total_tokens),
-                    estimated_cost_usd=float(r.estimated_cost_usd),
-                    spans=[SpanRecord(**sp) for sp in (r.spans or [])],
-                    resource_attributes=dict(r.resource_attributes or {}),
-                    created_at=r.created_at,
-                )
-                for r in rows
-            ]
+            return [self._to_ingested_trace(r) for r in rows]
+
+    # ------------------------- Online Eval Rules -------------------------
+    def list_online_rules(self) -> list[OnlineEvalRuleInfo]:
+        with self.db.session() as s:
+            rows = s.scalars(select(OnlineEvalRuleRow).order_by(OnlineEvalRuleRow.created_at.desc())).all()
+            return [self._to_online_rule(r) for r in rows]
+
+    def create_online_rule(self, payload: OnlineEvalRuleCreate) -> OnlineEvalRuleInfo:
+        now = _utc_now()
+        with self.db.session() as s:
+            row = OnlineEvalRuleRow(
+                id=_short_id("rule"),
+                name=payload.name.strip(),
+                service_name=(payload.service_name or "*").strip(),
+                sample_rate=float(payload.sample_rate),
+                judge_template_id=payload.judge_template_id.strip(),
+                auto_enqueue_on_fail=bool(payload.auto_enqueue_on_fail),
+                webhook_url=payload.webhook_url.strip(),
+                enabled=bool(payload.enabled),
+                created_at=now,
+                updated_at=now,
+            )
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            return self._to_online_rule(row)
+
+    def update_online_rule(self, rule_id: str, payload: OnlineEvalRuleUpdate) -> OnlineEvalRuleInfo | None:
+        with self.db.session() as s:
+            row = s.get(OnlineEvalRuleRow, rule_id)
+            if row is None:
+                return None
+            if payload.name is not None:
+                row.name = payload.name.strip()
+            if payload.service_name is not None:
+                row.service_name = payload.service_name.strip() or "*"
+            if payload.sample_rate is not None:
+                row.sample_rate = float(payload.sample_rate)
+            if payload.judge_template_id is not None:
+                row.judge_template_id = payload.judge_template_id.strip()
+            if payload.auto_enqueue_on_fail is not None:
+                row.auto_enqueue_on_fail = bool(payload.auto_enqueue_on_fail)
+            if payload.webhook_url is not None:
+                row.webhook_url = payload.webhook_url.strip()
+            if payload.enabled is not None:
+                row.enabled = bool(payload.enabled)
+            row.updated_at = _utc_now()
+            s.commit()
+            s.refresh(row)
+            return self._to_online_rule(row)
+
+    def delete_online_rule(self, rule_id: str) -> bool:
+        with self.db.session() as s:
+            row = s.get(OnlineEvalRuleRow, rule_id)
+            if row is None:
+                return False
+            s.delete(row)
+            s.commit()
+            return True
+
+    # ------------------------- Scheduled Regressions -------------------------
+    def list_schedules(self) -> list[EvalScheduleInfo]:
+        with self.db.session() as s:
+            rows = s.scalars(select(EvalScheduleRow).order_by(EvalScheduleRow.created_at.desc())).all()
+            return [self._to_schedule(r) for r in rows]
+
+    def get_schedule(self, schedule_id: str) -> EvalScheduleInfo | None:
+        with self.db.session() as s:
+            r = s.get(EvalScheduleRow, schedule_id)
+            return self._to_schedule(r) if r else None
+
+    def create_schedule(self, payload: EvalScheduleCreate) -> EvalScheduleInfo:
+        with self.db.session() as s:
+            row = EvalScheduleRow(
+                id=_short_id("sched"),
+                name=payload.name.strip(),
+                agent_id=payload.agent_id,
+                dataset_ids=list(payload.dataset_ids),
+                interval_minutes=int(payload.interval_minutes),
+                repeat_k=int(payload.repeat_k),
+                grader_mode=payload.grader_mode,
+                judge_template_ids=list(payload.judge_template_ids),
+                webhook_url=payload.webhook_url.strip(),
+                alert_on_fail_only=bool(payload.alert_on_fail_only),
+                enabled=bool(payload.enabled),
+                created_at=_utc_now(),
+            )
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            return self._to_schedule(row)
+
+    def update_schedule(self, schedule_id: str, payload: EvalScheduleUpdate) -> EvalScheduleInfo | None:
+        with self.db.session() as s:
+            row = s.get(EvalScheduleRow, schedule_id)
+            if row is None:
+                return None
+            if payload.name is not None:
+                row.name = payload.name.strip()
+            if payload.dataset_ids is not None:
+                row.dataset_ids = list(payload.dataset_ids)
+            if payload.interval_minutes is not None:
+                row.interval_minutes = int(payload.interval_minutes)
+            if payload.repeat_k is not None:
+                row.repeat_k = int(payload.repeat_k)
+            if payload.grader_mode is not None:
+                row.grader_mode = payload.grader_mode
+            if payload.judge_template_ids is not None:
+                row.judge_template_ids = list(payload.judge_template_ids)
+            if payload.webhook_url is not None:
+                row.webhook_url = payload.webhook_url.strip()
+            if payload.alert_on_fail_only is not None:
+                row.alert_on_fail_only = bool(payload.alert_on_fail_only)
+            if payload.enabled is not None:
+                row.enabled = bool(payload.enabled)
+            s.commit()
+            s.refresh(row)
+            return self._to_schedule(row)
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        with self.db.session() as s:
+            row = s.get(EvalScheduleRow, schedule_id)
+            if row is None:
+                return False
+            s.delete(row)
+            s.commit()
+            return True
+
+    def mark_schedule_executed(self, schedule_id: str, run_id: str, status: str) -> None:
+        with self.db.session() as s:
+            row = s.get(EvalScheduleRow, schedule_id)
+            if row is None:
+                return
+            row.last_run_at = _utc_now()
+            row.last_run_id = run_id
+            row.last_status = status
+            s.commit()
+
+    def claim_due_schedules(self) -> list[str]:
+        """Multi-replica safe schedule claiming using FOR UPDATE SKIP LOCKED on PostgreSQL."""
+        now = _utc_now()
+        claimed: list[str] = []
+        with self.db.session() as s:
+            stmt = select(EvalScheduleRow).where(EvalScheduleRow.enabled.is_(True))
+            if self.db.dialect_name == "postgresql":
+                stmt = stmt.with_for_update(skip_locked=True)
+            rows = s.scalars(stmt).all()
+            for r in rows:
+                due = r.last_run_at is None or (now - r.last_run_at) >= timedelta(minutes=max(1, int(r.interval_minutes)))
+                if due:
+                    r.last_run_at = now
+                    r.last_status = "running"
+                    claimed.append(r.id)
+            if claimed:
+                s.commit()
+        return claimed
+
+    @staticmethod
+    def _to_ingested_trace(r: IngestedTraceRow) -> IngestedTraceInfo:
+        return IngestedTraceInfo(
+            trace_id=r.trace_id,
+            service_name=r.service_name,
+            agent_id=r.agent_id,
+            run_id=r.run_id,
+            case_id=r.case_id,
+            session_id=r.session_id,
+            user_id=r.user_id,
+            root_span_name=r.root_span_name,
+            status=r.status,
+            total_duration_ms=float(r.total_duration_ms),
+            total_tokens=int(r.total_tokens),
+            estimated_cost_usd=float(r.estimated_cost_usd),
+            online_passed=r.online_passed,
+            online_scores=[ScoreItem(**sc) for sc in (r.online_scores or [])],
+            spans=[SpanRecord(**sp) for sp in (r.spans or [])],
+            resource_attributes=dict(r.resource_attributes or {}),
+            created_at=r.created_at,
+        )
+
+    @staticmethod
+    def _to_online_rule(r: OnlineEvalRuleRow) -> OnlineEvalRuleInfo:
+        return OnlineEvalRuleInfo(
+            id=r.id,
+            name=r.name,
+            service_name=r.service_name,
+            sample_rate=float(r.sample_rate),
+            judge_template_id=r.judge_template_id,
+            auto_enqueue_on_fail=bool(r.auto_enqueue_on_fail),
+            webhook_url=r.webhook_url,
+            enabled=bool(r.enabled),
+            created_at=r.created_at,
+            updated_at=r.updated_at,
+        )
+
+    @staticmethod
+    def _to_schedule(r: EvalScheduleRow) -> EvalScheduleInfo:
+        return EvalScheduleInfo(
+            id=r.id,
+            name=r.name,
+            agent_id=r.agent_id,
+            dataset_ids=list(r.dataset_ids or []),
+            interval_minutes=int(r.interval_minutes),
+            repeat_k=int(r.repeat_k),
+            grader_mode=r.grader_mode,
+            judge_template_ids=list(r.judge_template_ids or []),
+            webhook_url=r.webhook_url,
+            alert_on_fail_only=bool(r.alert_on_fail_only),
+            enabled=bool(r.enabled),
+            last_run_at=r.last_run_at,
+            last_run_id=r.last_run_id,
+            last_status=r.last_status,
+            created_at=r.created_at,
+        )
 
     # ------------------------- Row Mappers -------------------------
-    @staticmethod
-    def _to_agent(r: AgentTargetRow) -> AgentTarget:
+    def _to_agent(self, r: AgentTargetRow) -> AgentTarget:
         return AgentTarget(
             id=r.id,
             name=r.name,
@@ -1271,7 +1712,7 @@ class EvalRepository:
             protocol=r.protocol,
             endpoint=r.endpoint,
             description=r.description,
-            config=dict(r.config or {}),
+            config=self.cipher.decrypt_config(dict(r.config or {})),
             status=r.status,
             created_at=r.created_at,
         )

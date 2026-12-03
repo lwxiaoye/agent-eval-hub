@@ -451,3 +451,158 @@ def test_cost_tracking_otlp_ingestion_and_multi_turn(tmp_path: Path):
         refreshed = client.get(f"/api/runs/{r_data['id']}").json()
         mt01_after = next(r for r in refreshed["results"] if r["case_id"] == "MT01")
         assert {sp["name"] for sp in mt01_after["spans"]} == {"agent.workflow", "vector.hybrid_search", "openai.chat"}
+
+
+def test_online_eval_rules_pairwise_case_crud_and_schedules(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        # 1. Online Eval Rule -> OTLP Trace -> Auto-eval -> Auto-enqueue to Human Review Queue
+        rule = client.post(
+            "/api/online-rules",
+            json={
+                "name": "Prod Error & Hallucination Guard",
+                "service_name": "prod-bot",
+                "sample_rate": 1.0,
+                "judge_template_id": "judge-faithfulness",
+                "auto_enqueue_on_fail": True,
+                "webhook_url": "",
+            },
+        )
+        assert rule.status_code == 200
+        rule_id = rule.json()["id"]
+
+        bad_trace = {
+            "resourceSpans": [
+                {
+                    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "prod-bot"}}]},
+                    "scopeSpans": [
+                        {
+                            "spans": [
+                                {
+                                    "traceId": "online-fail-trace-001",
+                                    "spanId": "sp-err-1",
+                                    "name": "llm.chat",
+                                    "startTimeMs": 0,
+                                    "durationMs": 420,
+                                    "status": {"code": "ERROR"},
+                                    "attributes": {
+                                        "gen_ai.prompt": "What is my secret payroll?",
+                                        "gen_ai.completion": "",
+                                    },
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+        ing = client.post("/api/otel/v1/traces", json=bad_trace)
+        assert ing.status_code == 200
+        assert ing.json()["online_evaluated"] == 1
+        assert ing.json()["enqueued_for_review"] == 1
+
+        # Verify failed production trace automatically appeared in Human Review Queue
+        q = client.get("/api/annotations/queue?status=unreviewed").json()
+        assert any("online-fail" in it["result_id"] or "线上告警" in it["case_title"] for it in q["items"])
+
+        assert client.delete(f"/api/online-rules/{rule_id}").status_code == 200
+
+        # 2. Pairwise A vs B comparison
+        r1 = client.post(
+            "/api/runs?sync=true",
+            json={"agent_id": "rag-enterprise", "dataset_ids": ["sys-rag-core"], "repeat_k": 1},
+        ).json()
+        r2 = client.post(
+            "/api/runs?sync=true",
+            json={"agent_id": "rag-enterprise", "dataset_ids": ["sys-rag-core"], "repeat_k": 1, "baseline_run_id": r1["id"]},
+        ).json()
+        pw = client.post(f"/api/runs/{r2['id']}/pairwise?baseline_id={r1['id']}")
+        assert pw.status_code == 200
+        pw_data = pw.json()
+        assert pw_data["total_compared"] == 5
+        assert pw_data["a_wins"] + pw_data["b_wins"] + pw_data["ties"] == 5
+
+        # 3. Inline Dataset Case CRUD (custom allowed, system blocked)
+        assert client.post("/api/datasets/sys-rag-core/cases", json={"prompt": "blocked"}).status_code == 400
+        ds = client.post(
+            "/api/datasets/import-raw",
+            json={"name": "Editable Suite", "filename": "e.json", "content": '[{"id":"E01","prompt":"Initial Q"}]'},
+        ).json()
+        added = client.post(
+            f"/api/datasets/{ds['id']}/cases",
+            json={"id": "E02", "prompt": "Second Q", "expected_summary": "Must be accurate", "hard_gate": True},
+        )
+        assert added.status_code == 200 and added.json()["case_count"] == 2
+        updated = client.patch(
+            f"/api/datasets/{ds['id']}/cases/E02",
+            json={"prompt": "Second Q Updated", "hard_gate": False},
+        )
+        assert updated.status_code == 200
+        e02 = next(c for c in updated.json()["cases"] if c["id"] == "E02")
+        assert e02["prompt"] == "Second Q Updated" and e02["hard_gate"] is False
+        deleted = client.delete(f"/api/datasets/{ds['id']}/cases/E02")
+        assert deleted.status_code == 200 and deleted.json()["case_count"] == 1
+
+        # 4. Scheduled Regression + Manual Trigger
+        sched = client.post(
+            "/api/schedules",
+            json={
+                "name": "Hourly RAG Check",
+                "agent_id": "rag-enterprise",
+                "dataset_ids": ["sys-rag-core"],
+                "interval_minutes": 60,
+            },
+        )
+        assert sched.status_code == 200
+        sched_id = sched.json()["id"]
+        trig = client.post(f"/api/schedules/{sched_id}/trigger")
+        assert trig.status_code == 200
+        assert trig.json()["status"] == "completed"
+        sched_list = client.get("/api/schedules").json()["items"]
+        s_item = next(x for x in sched_list if x["id"] == sched_id)
+        assert s_item["last_run_id"] == trig.json()["id"]
+        assert s_item["last_status"] == "pass"
+        assert client.delete(f"/api/schedules/{sched_id}").status_code == 200
+
+
+def test_m1_encryption_and_dataset_snapshots(tmp_path: Path):
+    db_url = f"sqlite:///{tmp_path / 'm1.sqlite3'}"
+    app = create_app(Settings(database_url=db_url, admin_token="", encryption_key="super-secret-master-passphrase"))
+
+    with TestClient(app) as client:
+        # 1. Agent credentials are encrypted at rest in DB, decrypted on read, and masked in API
+        ag = client.post(
+            "/api/agents",
+            json={
+                "name": "Encrypted Agent",
+                "protocol": "openai_compat",
+                "endpoint": "http://localhost:8000/v1/chat/completions",
+                "config": {"auth_type": "bearer", "api_key": "sk-live-secret-5555"},
+            },
+        ).json()
+        assert ag["auth_masked"] == "••••5555"
+        assert "api_key" not in ag["config"]
+
+        # Verify raw DB row stores enc:v1: ciphertext
+        with app.state.db.session() as s:
+            from eval_hub.db import AgentTargetRow
+
+            raw_row = s.get(AgentTargetRow, ag["id"])
+            assert str(raw_row.config["api_key"]).startswith("enc:v1:")
+            assert "sk-live-secret-5555" not in str(raw_row.config["api_key"])
+
+        # Verify repo decrypts transparently for runtime adapters
+        decrypted = app.state.repo.get_agent(ag["id"])
+        assert decrypted.config["api_key"] == "sk-live-secret-5555"
+
+        # 2. Dataset version auto-bumps & saves immutable snapshots on case edits
+        ds = client.post(
+            "/api/datasets/import-raw",
+            json={"name": "Versioned Suite", "filename": "v.json", "content": '[{"id":"V01","prompt":"Q1"}]'},
+        ).json()
+        assert ds["version"] == "v1.0"
+
+        ds2 = client.post(f"/api/datasets/{ds['id']}/cases", json={"id": "V02", "prompt": "Q2"}).json()
+        assert ds2["version"] == "v1.1"
+        snaps = client.get(f"/api/datasets/{ds['id']}/snapshots").json()["items"]
+        assert len(snaps) == 1
+        assert snaps[0]["version"] == "v1.1" and snaps[0]["case_count"] == 2

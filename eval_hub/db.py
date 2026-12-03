@@ -64,6 +64,17 @@ class DatasetRow(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
 
 
+class DatasetSnapshotRow(Base):
+    __tablename__ = "eval_dataset_snapshots"
+
+    id = Column(String(64), primary_key=True)
+    dataset_id = Column(String(64), ForeignKey("eval_datasets.id", ondelete="CASCADE"), nullable=False, index=True)
+    version = Column(String(32), nullable=False)
+    case_count = Column(Integer, nullable=False, default=0)
+    cases_snapshot = Column(JSONType, nullable=False, default=list)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+
+
 class DatasetBindingRow(Base):
     __tablename__ = "eval_dataset_bindings"
     __table_args__ = (UniqueConstraint("dataset_id", "agent_id", name="uq_dataset_agent"),)
@@ -191,9 +202,46 @@ class IngestedTraceRow(Base):
     total_duration_ms = Column(Float, nullable=False, default=0.0)
     total_tokens = Column(Integer, nullable=False, default=0)
     estimated_cost_usd = Column(Float, nullable=False, default=0.0)
+    online_passed = Column(Boolean, nullable=True)
+    online_scores = Column(JSONType, nullable=False, default=list)
     spans = Column(JSONType, nullable=False, default=list)
     resource_attributes = Column(JSONType, nullable=False, default=dict)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now, index=True)
+
+
+class OnlineEvalRuleRow(Base):
+    __tablename__ = "eval_online_rules"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    service_name = Column(String(160), nullable=False, default="*")
+    sample_rate = Column(Float, nullable=False, default=1.0)
+    judge_template_id = Column(String(64), nullable=False)
+    auto_enqueue_on_fail = Column(Boolean, nullable=False, default=True)
+    webhook_url = Column(Text, nullable=False, default="")
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+
+
+class EvalScheduleRow(Base):
+    __tablename__ = "eval_schedules"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    agent_id = Column(String(64), ForeignKey("eval_agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    dataset_ids = Column(JSONType, nullable=False, default=list)
+    interval_minutes = Column(Integer, nullable=False, default=60)
+    repeat_k = Column(Integer, nullable=False, default=1)
+    grader_mode = Column(String(24), nullable=False, default="rules")
+    judge_template_ids = Column(JSONType, nullable=False, default=list)
+    webhook_url = Column(Text, nullable=False, default="")
+    alert_on_fail_only = Column(Boolean, nullable=False, default=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    last_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_run_id = Column(String(64), nullable=True)
+    last_status = Column(String(32), nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
 
 
 Index("ix_eval_runs_agent_created", EvalRunRow.agent_id, EvalRunRow.created_at)
@@ -249,6 +297,10 @@ class Database:
             ],
             "eval_runs": [
                 ("judge_template_ids", f"{json_sql} NOT NULL DEFAULT '[]'"),
+            ],
+            "eval_ingested_traces": [
+                ("online_passed", "BOOLEAN NULL"),
+                ("online_scores", f"{json_sql} NOT NULL DEFAULT '[]'"),
             ],
         }
         with self.engine.begin() as conn:

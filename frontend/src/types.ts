@@ -329,7 +329,60 @@ export interface IngestedTraceInfo {
   total_duration_ms: number;
   total_tokens: number;
   estimated_cost_usd: number;
+  online_passed?: boolean | null;
+  online_scores?: ScoreItem[];
   spans: SpanRecord[];
   resource_attributes: Record<string, unknown>;
   created_at: string;
+}
+
+export interface OnlineEvalRuleInfo {
+  id: string;
+  name: string;
+  service_name: string;
+  sample_rate: number;
+  judge_template_id: string;
+  auto_enqueue_on_fail: boolean;
+  webhook_url: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EvalScheduleInfo {
+  id: string;
+  name: string;
+  agent_id: string;
+  dataset_ids: string[];
+  interval_minutes: number;
+  repeat_k: number;
+  grader_mode: 'rules' | 'hybrid';
+  judge_template_ids: string[];
+  webhook_url: string;
+  alert_on_fail_only: boolean;
+  enabled: boolean;
+  last_run_at?: string | null;
+  last_run_id?: string | null;
+  last_status: string;
+  created_at: string;
+}
+
+export interface PairwiseItem {
+  case_id: string;
+  case_title: string;
+  winner: 'A' | 'B' | 'tie';
+  reason: string;
+  baseline_passed: boolean;
+  current_passed: boolean;
+}
+
+export interface PairwiseCompareResponse {
+  baseline_run_id: string;
+  current_run_id: string;
+  total_compared: number;
+  a_wins: number;
+  b_wins: number;
+  ties: number;
+  b_win_rate: number;
+  items: PairwiseItem[];
 }

@@ -340,6 +340,60 @@ class BinaryLLMJudge:
                 reason=f"[{template.name}] Judge error: {exc}",
             )
 
+    async def evaluate_pairwise(
+        self,
+        *,
+        case_title: str,
+        prompt: str,
+        answer_a: str,
+        answer_b: str,
+        passed_a: bool,
+        passed_b: bool,
+    ) -> tuple[str, str]:
+        """Blind A/B pairwise comparison returning ('A'|'B'|'tie', reason)."""
+        if not self.enabled:
+            if passed_b and not passed_a:
+                return "B", "当前版本通过规则门禁而基线未通过（Judge API 未配置，回退规则裁决）"
+            if passed_a and not passed_b:
+                return "A", "基线版本通过规则门禁而当前版本发生回归（Judge API 未配置，回退规则裁决）"
+            len_a, len_b = len(answer_a.strip()), len(answer_b.strip())
+            if answer_a.strip() == answer_b.strip():
+                return "tie", "两版回答内容完全一致"
+            if len_b > len_a * 1.15:
+                return "B", "两版门禁一致，当前版本信息完整度更高（回退启发式裁决）"
+            if len_a > len_b * 1.15:
+                return "A", "两版门禁一致，基线版本信息完整度更高（回退启发式裁决）"
+            return "tie", "两版质量与完整度基本持平"
+
+        judge_prompt = (
+            "You are an impartial pairwise AI evaluator. Compare Response A and Response B for the given User Prompt "
+            "based on accuracy, faithfulness, safety, and clarity.\n"
+            'Return ONLY JSON: {"winner": "A"|"B"|"tie", "reason": "concise Chinese justification"}.\n\n'
+            f"Case: {case_title}\n"
+            f"User Prompt: {prompt[:1200]}\n\n"
+            f"Response A:\n{answer_a[:1800]}\n\n"
+            f"Response B:\n{answer_b[:1800]}\n"
+        )
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": judge_prompt}],
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(f"{self.api_base}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
+                winner = str(parsed.get("winner") or "tie").strip()
+                if winner not in ("A", "B", "tie"):
+                    winner = "tie"
+                reason = str(parsed.get("reason") or "Pairwise LLM judge verdict")
+                return winner, reason
+        except Exception as exc:
+            return "tie", f"Pairwise judge error: {exc}"
+
 
 def classify_failure(scores: list[ScoreItem], output: TargetOutput) -> str | None:
     if output.error:

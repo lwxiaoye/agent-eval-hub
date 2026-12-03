@@ -16,6 +16,7 @@ class Settings:
     cors_origins: tuple[str, ...] = ("*",)
     plugin_dir: str = ""
     allow_unsafe_plugins: bool = False
+    encryption_key: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -36,4 +37,5 @@ class Settings:
             cors_origins=cors_origins,
             plugin_dir=os.getenv("EVAL_HUB_PLUGIN_DIR", "").strip(),
             allow_unsafe_plugins=allow_unsafe,
+            encryption_key=os.getenv("EVAL_HUB_ENCRYPTION_KEY", "").strip(),
         )

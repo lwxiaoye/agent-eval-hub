@@ -1,30 +1,105 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { evalApi } from '../api';
 import { tr } from '../i18n';
-import type { DiagnoseResponse, EvalResultRecord, EvalRunInfo, IngestedTraceInfo, LangMode } from '../types';
+import type {
+  DiagnoseResponse,
+  EvalResultRecord,
+  EvalRunInfo,
+  IngestedTraceInfo,
+  JudgeTemplateInfo,
+  LangMode,
+  OnlineEvalRuleInfo,
+  ToastKind,
+} from '../types';
 
 interface TracesViewProps {
   lang: LangMode;
   run: EvalRunInfo | null;
   diagnosis: DiagnoseResponse | null;
+  judges: JudgeTemplateInfo[];
   onRunDiagnose: () => void;
   onInspectTrace: (r: EvalResultRecord) => void;
+  onToast: (msg: string, kind?: ToastKind) => void;
 }
 
-export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace }: TracesViewProps) {
-  const [tab, setTab] = useState<'eval' | 'otlp'>('eval');
+export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInspectTrace, onToast }: TracesViewProps) {
+  const [tab, setTab] = useState<'eval' | 'otlp' | 'rules'>('eval');
   const [otlpTraces, setOtlpTraces] = useState<IngestedTraceInfo[]>([]);
   const [loadingOtlp, setLoadingOtlp] = useState(false);
 
+  const [rules, setRules] = useState<OnlineEvalRuleInfo[]>([]);
+  const [showRuleForm, setShowRuleForm] = useState(false);
+  const [rName, setRName] = useState('');
+  const [rService, setRService] = useState('*');
+  const [rSample, setRSample] = useState('1.0');
+  const [rJudgeId, setRJudgeId] = useState(judges[0]?.id || 'judge-faithfulness');
+  const [rWebhook, setRWebhook] = useState('');
+
+  const loadRules = useCallback(async () => {
+    try {
+      const res = await evalApi.listOnlineRules();
+      setRules(res.items);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
-    if (tab !== 'otlp') return;
-    setLoadingOtlp(true);
-    evalApi
-      .listIngestedTraces(50)
-      .then((res) => setOtlpTraces(res.items))
-      .catch(() => setOtlpTraces([]))
-      .finally(() => setLoadingOtlp(false));
-  }, [tab]);
+    if (tab === 'otlp') {
+      setLoadingOtlp(true);
+      evalApi
+        .listIngestedTraces(50)
+        .then((res) => setOtlpTraces(res.items))
+        .catch(() => setOtlpTraces([]))
+        .finally(() => setLoadingOtlp(false));
+    } else if (tab === 'rules') {
+      void loadRules();
+    }
+  }, [tab, loadRules]);
+
+  const handleCreateRule = async () => {
+    if (!rName.trim()) {
+      onToast(lang === 'zh' ? '请填写规则名称' : 'Rule name required', 'error');
+      return;
+    }
+    try {
+      await evalApi.createOnlineRule({
+        name: rName.trim(),
+        service_name: rService.trim() || '*',
+        sample_rate: Math.min(1, Math.max(0.05, Number(rSample) || 1.0)),
+        judge_template_id: rJudgeId || judges[0]?.id || 'judge-faithfulness',
+        auto_enqueue_on_fail: true,
+        webhook_url: rWebhook.trim(),
+        enabled: true,
+      });
+      setRName('');
+      setRWebhook('');
+      setShowRuleForm(false);
+      await loadRules();
+      onToast(lang === 'zh' ? '线上自动评测规则已生效' : 'Online eval rule created', 'success');
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleToggleRule = async (rl: OnlineEvalRuleInfo) => {
+    try {
+      await evalApi.updateOnlineRule(rl.id, { enabled: !rl.enabled });
+      await loadRules();
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    try {
+      await evalApi.deleteOnlineRule(id);
+      await loadRules();
+      onToast(lang === 'zh' ? '已删除规则' : 'Rule deleted', 'info');
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    }
+  };
 
   const results = run?.results || [];
   const fails = results.filter((r) => !r.passed);
@@ -35,13 +110,17 @@ export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace
     <>
       <div className="card anim-in" style={{ padding: '20px 24px', marginBottom: 16, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 650 }}>{tr(lang, 'tracesTitle')}</h2>
+          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>{tr(lang, 'tracesTitle')}</h2>
           <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 3 }}>
             {tab === 'eval'
               ? tr(lang, 'tracesSub')
-              : lang === 'zh'
-                ? '标准 OpenTelemetry OTLP/HTTP JSON 接收端点：POST /api/otel/v1/traces（支持自动关联评测用例嵌套 Span）'
-                : 'Standard OTLP/HTTP JSON endpoint: POST /api/otel/v1/traces'}
+              : tab === 'otlp'
+                ? lang === 'zh'
+                  ? '标准 OpenTelemetry OTLP/HTTP JSON 接收端点：POST /api/otel/v1/traces'
+                  : 'Standard OTLP/HTTP JSON endpoint: POST /api/otel/v1/traces'
+                : lang === 'zh'
+                  ? '生产 Trace 流入后自动按采样率运行 AI 裁判，未通过样本自动推入「人工复核台」并触发 Webhook 告警。'
+                  : 'Automatically score incoming OTLP traces with AI Judges and enqueue low-scoring traces for human review.'}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -51,6 +130,9 @@ export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace
             </button>
             <button type="button" className={`seg-btn ${tab === 'otlp' ? 'is-active' : ''}`} onClick={() => setTab('otlp')}>
               {lang === 'zh' ? 'OTLP 实时上报' : 'OTLP Ingested'}
+            </button>
+            <button type="button" className={`seg-btn ${tab === 'rules' ? 'is-active' : ''}`} onClick={() => setTab('rules')}>
+              {lang === 'zh' ? '线上评测规则' : 'Online Rules'} ({rules.length})
             </button>
           </div>
           {tab === 'eval' && run && (
@@ -68,6 +150,11 @@ export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace
                 {fails.length} {lang === 'zh' ? '条未通过' : 'fails'}
               </span>
             </>
+          )}
+          {tab === 'rules' && (
+            <button type="button" className="btn-primary" style={{ fontSize: 12, padding: '6px 12px' }} onClick={() => setShowRuleForm((v) => !v)}>
+              {showRuleForm ? (lang === 'zh' ? '收起' : 'Close') : lang === 'zh' ? '+ 新建线上规则' : '+ New Rule'}
+            </button>
           )}
         </div>
       </div>
@@ -163,7 +250,7 @@ export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace
                         case_id: t.case_id || t.trace_id.slice(0, 10),
                         case_title: t.root_span_name || t.service_name,
                         dimension: t.session_id ? `session:${t.session_id}` : 'otlp',
-                        passed: t.status === 'ok',
+                        passed: t.online_passed ?? t.status === 'ok',
                         hard_gate_passed: t.status === 'ok',
                         pass_at_k: 1,
                         pass_pow_k: 1,
@@ -173,7 +260,7 @@ export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace
                         estimated_cost_usd: t.estimated_cost_usd,
                         diagnosis: `OTLP Service: ${t.service_name} · ${spans.length} nested spans${t.session_id ? ` · Session ${t.session_id}` : ''}`,
                         answer_preview: '',
-                        scores: [],
+                        scores: t.online_scores || [],
                         spans,
                       })
                     }
@@ -181,6 +268,11 @@ export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span className={`chip ${t.status === 'ok' ? 'chip-jade' : 'chip-rose'}`}>{t.status.toUpperCase()}</span>
+                        {t.online_passed != null && (
+                          <span className={`chip ${t.online_passed ? 'chip-jade' : 'chip-rose'}`}>
+                            {t.online_passed ? (lang === 'zh' ? '线上裁决通过' : 'Online PASS') : lang === 'zh' ? '线上告警 · 已入复核台' : 'Online FAIL · Queued'}
+                          </span>
+                        )}
                         <span className="chip chip-indigo mono">{t.service_name}</span>
                         {t.session_id && <span className="chip mono">session:{t.session_id}</span>}
                         <strong style={{ fontSize: 14 }}>{t.root_span_name || t.trace_id}</strong>
@@ -198,6 +290,88 @@ export function TracesView({ lang, run, diagnosis, onRunDiagnose, onInspectTrace
                   </div>
                 );
               })}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === 'rules' && (
+        <>
+          {showRuleForm && (
+            <div className="card anim-in" style={{ padding: '18px 22px', marginBottom: 16 }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 15, fontWeight: 650 }}>
+                {lang === 'zh' ? '新建线上自动评测规则（Trace → AI 裁判 → 人工复核）' : 'Create Online Eval Rule'}
+              </h3>
+              <div className="grid-2" style={{ gap: 12, marginBottom: 12 }}>
+                <div>
+                  <label className="field-label">{lang === 'zh' ? '规则名称' : 'Rule Name'}</label>
+                  <input className="input" value={rName} onChange={(e) => setRName(e.target.value)} placeholder="如：生产 RAG 幻觉实时巡检" />
+                </div>
+                <div>
+                  <label className="field-label">{lang === 'zh' ? '监听服务名（* 表示全部）' : 'Target Service Name (* for all)'}</label>
+                  <input className="input mono" value={rService} onChange={(e) => setRService(e.target.value)} placeholder="*" />
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 12 }}>
+                <div>
+                  <label className="field-label">{lang === 'zh' ? '绑定 AI 裁判模板' : 'AI Judge Template'}</label>
+                  <select className="input" value={rJudgeId} onChange={(e) => setRJudgeId(e.target.value)}>
+                    {judges.map((j) => (
+                      <option key={j.id} value={j.id}>
+                        {j.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="field-label">{lang === 'zh' ? '采样率 (0.05 ~ 1.0)' : 'Sample Rate'}</label>
+                  <input className="input mono" type="number" step="0.1" min="0.05" max="1" value={rSample} onChange={(e) => setRSample(e.target.value)} />
+                </div>
+                <div>
+                  <label className="field-label">{lang === 'zh' ? '告警 Webhook（可选）' : 'Alert Webhook (Optional)'}</label>
+                  <input className="input" value={rWebhook} onChange={(e) => setRWebhook(e.target.value)} placeholder="https://open.feishu.cn/..." />
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn-ghost" onClick={() => setShowRuleForm(false)}>
+                  {lang === 'zh' ? '取消' : 'Cancel'}
+                </button>
+                <button type="button" className="btn-primary" onClick={() => void handleCreateRule()}>
+                  {lang === 'zh' ? '保存并启用' : 'Save Rule'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {rules.length === 0 ? (
+            <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--ink-muted)' }}>
+              {lang === 'zh' ? '暂未配置线上自动评测规则。点击右上角「+ 新建线上规则」开启生产流量自动质检。' : 'No online eval rules configured yet.'}
+            </div>
+          ) : (
+            <div className="grid-2">
+              {rules.map((rl) => (
+                <div key={rl.id} className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <span className={`chip ${rl.enabled ? 'chip-jade' : ''}`}>{rl.enabled ? (lang === 'zh' ? '运行中' : 'Active') : lang === 'zh' ? '已暂停' : 'Paused'}</span>
+                      <span className="chip mono">service: {rl.service_name}</span>
+                      <span className="chip mono">{Math.round(rl.sample_rate * 100)}%</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button type="button" className="btn-ghost" style={{ padding: '3px 8px', fontSize: 11.5 }} onClick={() => void handleToggleRule(rl)}>
+                        {rl.enabled ? (lang === 'zh' ? '暂停' : 'Pause') : lang === 'zh' ? '启用' : 'Enable'}
+                      </button>
+                      <button type="button" className="btn-ghost" style={{ padding: '3px 8px', fontSize: 11.5, color: 'var(--rose)' }} onClick={() => void handleDeleteRule(rl.id)}>
+                        {lang === 'zh' ? '删除' : 'Del'}
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 15, fontWeight: 650 }}>{rl.name}</div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                    Judge: <span className="mono">{rl.judge_template_id}</span> · {rl.auto_enqueue_on_fail ? (lang === 'zh' ? '低分自动进入人工复核台' : 'Auto-enqueue on fail') : ''}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </>

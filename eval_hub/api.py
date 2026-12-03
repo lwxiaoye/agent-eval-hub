@@ -4,10 +4,13 @@ import asyncio
 import csv
 import io
 import json
+import random
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
@@ -16,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from .adapters import AdapterRegistry
 from .config import Settings
+from .crypto import SecretCipher
 from .db import Database
 from .eval_agent import EvalAgentService
 from .pricing import DEFAULT_MODEL_PRICING
@@ -27,10 +31,20 @@ from .schemas import (
     AnnotationCreate,
     DatasetCreate,
     EvalAgentGenerateRequest,
+    EvalCase,
+    EvalCaseInput,
+    EvalCaseUpdate,
     EvalRunCreate,
+    EvalScheduleCreate,
+    EvalScheduleUpdate,
     JudgeTemplateCreate,
     JudgeTemplateUpdate,
+    OnlineEvalRuleCreate,
+    OnlineEvalRuleUpdate,
+    PairwiseCompareResponse,
+    PairwiseItem,
     PromoteToDatasetRequest,
+    TargetOutput,
 )
 from .scorers import BinaryLLMJudge
 from .seeds import ensure_default_seeds
@@ -61,7 +75,8 @@ class DatasetRawImportRequest(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or Settings.from_env()
     db = Database(cfg.database_url)
-    repo = EvalRepository(db)
+    cipher = SecretCipher(cfg.encryption_key)
+    repo = EvalRepository(db, cipher=cipher)
     registry = AdapterRegistry(
         plugin_dir=cfg.plugin_dir,
         allow_unsafe_plugins=cfg.allow_unsafe_plugins,
@@ -71,11 +86,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     eval_agent = EvalAgentService(repo=repo, api_base=cfg.judge_api_base, api_key=cfg.judge_api_key, model=cfg.judge_model)
     bg_tasks: set[asyncio.Task[Any]] = set()
 
+    async def _send_webhook(webhook_url: str, title: str, text: str, details: dict[str, Any]) -> None:
+        url = (webhook_url or "").strip()
+        if not url:
+            return
+        payload = {
+            "msg_type": "text",
+            "content": {"text": f"[{title}] {text}"},
+            "text": f"[{title}] {text}",
+            "title": title,
+            "details": details,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                await client.post(url, json=payload)
+        except Exception:
+            pass
+
+    async def _execute_schedule(schedule_id: str) -> dict[str, Any] | None:
+        sched = repo.get_schedule(schedule_id)
+        if sched is None:
+            return None
+        run = repo.create_run(
+            agent_id=sched.agent_id,
+            dataset_ids=sched.dataset_ids,
+            repeat_k=sched.repeat_k,
+            grader_mode=sched.grader_mode,
+            judge_template_ids=sched.judge_template_ids,
+            label=f"[定时] {sched.name}",
+        )
+        completed = await runner.execute_run(run.id, concurrency=4)
+        status_str = "pass" if (completed.status == "completed" and completed.summary.hard_gates_all_pass) else "fail"
+        await asyncio.to_thread(repo.mark_schedule_executed, sched.id, completed.id, status_str)
+        if sched.webhook_url and (not sched.alert_on_fail_only or status_str != "pass"):
+            msg = (
+                f"Agent={sched.agent_id} · 通过率 {completed.summary.pass_rate}% · "
+                f"硬门禁={'通过' if completed.summary.hard_gates_all_pass else '拦截'} · Run={completed.id}"
+            )
+            await _send_webhook(
+                sched.webhook_url,
+                title=f"定时回归{'告警' if status_str != 'pass' else '报告'} · {sched.name}",
+                text=msg,
+                details={"run_id": completed.id, "pass_rate": completed.summary.pass_rate, "status": status_str},
+            )
+        return completed.model_dump(mode="json")
+
+    async def _scheduler_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(30)
+                claimed_ids = await asyncio.to_thread(repo.claim_due_schedules)
+                for sid in claimed_ids:
+                    task = asyncio.create_task(_execute_schedule(sid))
+                    bg_tasks.add(task)
+                    task.add_done_callback(bg_tasks.discard)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         db.init_schema()
         repo.recover_orphaned_runs()
         ensure_default_seeds(repo)
+        sched_task = asyncio.create_task(_scheduler_loop())
+        bg_tasks.add(sched_task)
         yield
         for task in list(bg_tasks):
             task.cancel()
@@ -291,6 +367,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Dataset not found or system built-in dataset cannot be deleted")
         return {"deleted": True, "id": dataset_id}
 
+    @app.post("/api/datasets/{dataset_id}/cases", dependencies=[Depends(require_admin)])
+    async def add_dataset_case(dataset_id: str, payload: EvalCaseInput):
+        ds = repo.add_dataset_case(dataset_id, payload)
+        if ds is None:
+            raise HTTPException(status_code=400, detail="Dataset not found or system dataset cannot be modified")
+        return ds.model_dump(mode="json")
+
+    @app.patch("/api/datasets/{dataset_id}/cases/{case_id}", dependencies=[Depends(require_admin)])
+    async def update_dataset_case(dataset_id: str, case_id: str, payload: EvalCaseUpdate):
+        ds = repo.update_dataset_case(dataset_id, case_id, payload)
+        if ds is None:
+            raise HTTPException(status_code=400, detail="Case not found or system dataset cannot be modified")
+        return ds.model_dump(mode="json")
+
+    @app.delete("/api/datasets/{dataset_id}/cases/{case_id}", dependencies=[Depends(require_admin)])
+    async def delete_dataset_case(dataset_id: str, case_id: str):
+        ds = repo.delete_dataset_case(dataset_id, case_id)
+        if ds is None:
+            raise HTTPException(status_code=400, detail="Case not found or system dataset cannot be modified")
+        return ds.model_dump(mode="json")
+
+    @app.get("/api/datasets/{dataset_id}/snapshots", dependencies=[Depends(require_admin)])
+    async def list_dataset_snapshots(dataset_id: str):
+        return {"items": repo.list_dataset_snapshots(dataset_id)}
+
     # ------------------------- Evaluation Runs -------------------------
     @app.get("/api/runs", dependencies=[Depends(require_admin)])
     async def list_runs(agent_id: str | None = Query(default=None), limit: int = Query(default=20, ge=1, le=100)):
@@ -452,6 +553,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Baseline run not found")
         return diff.model_dump(mode="json")
 
+    @app.post("/api/runs/{run_id}/pairwise", dependencies=[Depends(require_admin)])
+    async def pairwise_compare_runs(run_id: str, baseline_id: str | None = Query(default=None)):
+        cur = repo.get_run(run_id, include_results=True)
+        if cur is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        base_id = baseline_id or cur.baseline_run_id
+        if not base_id:
+            raise HTTPException(status_code=400, detail="No baseline run available for pairwise comparison")
+        base = repo.get_run(base_id, include_results=True)
+        if base is None:
+            raise HTTPException(status_code=404, detail="Baseline run not found")
+
+        base_map = {r.case_id: r for r in base.results}
+        items: list[PairwiseItem] = []
+        a_wins = b_wins = ties = 0
+        for r in cur.results:
+            b = base_map.get(r.case_id)
+            if b is None:
+                continue
+            winner, reason = await judge.evaluate_pairwise(
+                case_title=r.case_title,
+                prompt=r.prompt or r.case_title,
+                answer_a=b.full_answer or b.answer_preview,
+                answer_b=r.full_answer or r.answer_preview,
+                passed_a=b.passed,
+                passed_b=r.passed,
+            )
+            if winner == "A":
+                a_wins += 1
+            elif winner == "B":
+                b_wins += 1
+            else:
+                ties += 1
+            items.append(
+                PairwiseItem(
+                    case_id=r.case_id,
+                    case_title=r.case_title,
+                    winner=winner,  # type: ignore[arg-type]
+                    reason=reason,
+                    baseline_passed=b.passed,
+                    current_passed=r.passed,
+                )
+            )
+        decided = a_wins + b_wins
+        b_win_rate = round((b_wins / decided) * 100.0, 1) if decided > 0 else 50.0
+        return PairwiseCompareResponse(
+            baseline_run_id=base_id,
+            current_run_id=run_id,
+            total_compared=len(items),
+            a_wins=a_wins,
+            b_wins=b_wins,
+            ties=ties,
+            b_win_rate=b_win_rate,
+            items=items,
+        ).model_dump(mode="json")
+
     @app.get("/api/runs/{run_id}/otel", dependencies=[Depends(require_admin)])
     async def export_otel(run_id: str):
         data = repo.export_run_otel(run_id)
@@ -514,7 +671,89 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/otel/v1/traces", dependencies=[Depends(require_admin)])
     async def ingest_otlp_traces(payload: dict[str, Any]):
-        return await asyncio.to_thread(repo.ingest_otlp_payload, payload)
+        res = await asyncio.to_thread(repo.ingest_otlp_payload, payload)
+        rules = [r for r in await asyncio.to_thread(repo.list_online_rules) if r.enabled]
+        online_evaluated = 0
+        enqueued_for_review = 0
+
+        if rules:
+            for tid in res.get("trace_ids") or []:
+                trace = await asyncio.to_thread(repo.get_ingested_trace, tid)
+                if trace is None:
+                    continue
+                matched_rules = [
+                    rl
+                    for rl in rules
+                    if (rl.service_name in ("*", "") or rl.service_name == trace.service_name)
+                    and (rl.sample_rate >= 1.0 or random.random() <= rl.sample_rate)
+                ]
+                if not matched_rules:
+                    continue
+
+                # Extract prompt/answer from span attributes for online evaluation
+                merged_attrs = dict(trace.resource_attributes or {})
+                for sp in trace.spans:
+                    merged_attrs.update(sp.attributes or {})
+                prompt_text = str(
+                    merged_attrs.get("gen_ai.prompt")
+                    or merged_attrs.get("input.value")
+                    or merged_attrs.get("llm.input")
+                    or trace.root_span_name
+                    or f"OTLP Trace {trace.trace_id}"
+                )
+                answer_text = str(
+                    merged_attrs.get("gen_ai.completion")
+                    or merged_attrs.get("output.value")
+                    or merged_attrs.get("llm.output")
+                    or ("" if trace.status == "error" else f"Trace completed ({len(trace.spans)} spans)")
+                )
+                err_text = "OTLP trace error status" if trace.status == "error" else None
+
+                scores = []
+                enqueued_rule_webhooks: list[str] = []
+                should_enqueue = False
+                for rl in matched_rules:
+                    tpl = await asyncio.to_thread(repo.get_judge_template, rl.judge_template_id)
+                    if tpl is None:
+                        continue
+                    sc = await judge.evaluate_with_template(
+                        EvalCase(id=trace.case_id or trace.trace_id[:8], dataset_id="online", prompt=prompt_text),
+                        TargetOutput(answer=answer_text, error=err_text, latency_ms=trace.total_duration_ms, spans=trace.spans),
+                        tpl,
+                    )
+                    scores.append(sc)
+                    if not sc.passed:
+                        if rl.auto_enqueue_on_fail:
+                            should_enqueue = True
+                        if rl.webhook_url:
+                            enqueued_rule_webhooks.append(rl.webhook_url)
+
+                if scores:
+                    overall_ok = all(s.passed for s in scores)
+                    await asyncio.to_thread(repo.update_ingested_trace_eval, trace.trace_id, scores, overall_ok)
+                    online_evaluated += 1
+                    if not overall_ok and should_enqueue:
+                        diag = " ; ".join(s.reason for s in scores if not s.passed)
+                        await asyncio.to_thread(
+                            repo.enqueue_online_trace_for_review,
+                            trace,
+                            prompt=prompt_text,
+                            answer=answer_text,
+                            scores=scores,
+                            diagnosis=diag,
+                        )
+                        enqueued_for_review += 1
+                        for wh in enqueued_rule_webhooks:
+                            await _send_webhook(
+                                wh,
+                                title=f"线上自动评测告警 · {trace.service_name}",
+                                text=f"Trace={trace.trace_id} 未通过线上裁判：{diag}",
+                                details={"trace_id": trace.trace_id, "service": trace.service_name},
+                            )
+
+        res["online_evaluated"] = online_evaluated
+        res["enqueued_for_review"] = enqueued_for_review
+        return res
 
     @app.get("/api/otel/traces", dependencies=[Depends(require_admin)])
     async def list_ingested_traces(
@@ -525,6 +764,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         items = repo.list_ingested_traces(service_name=service_name, session_id=session_id, run_id=run_id, limit=limit)
         return {"items": [t.model_dump(mode="json") for t in items]}
+
+    # ------------------------- Online Eval Rules -------------------------
+    @app.get("/api/online-rules", dependencies=[Depends(require_admin)])
+    async def list_online_rules():
+        return {"items": [r.model_dump(mode="json") for r in repo.list_online_rules()]}
+
+    @app.post("/api/online-rules", dependencies=[Depends(require_admin)])
+    async def create_online_rule(payload: OnlineEvalRuleCreate):
+        return repo.create_online_rule(payload).model_dump(mode="json")
+
+    @app.patch("/api/online-rules/{rule_id}", dependencies=[Depends(require_admin)])
+    async def update_online_rule(rule_id: str, payload: OnlineEvalRuleUpdate):
+        rl = repo.update_online_rule(rule_id, payload)
+        if rl is None:
+            raise HTTPException(status_code=404, detail="Online eval rule not found")
+        return rl.model_dump(mode="json")
+
+    @app.delete("/api/online-rules/{rule_id}", dependencies=[Depends(require_admin)])
+    async def delete_online_rule(rule_id: str):
+        if not repo.delete_online_rule(rule_id):
+            raise HTTPException(status_code=404, detail="Online eval rule not found")
+        return {"deleted": True, "id": rule_id}
+
+    # ------------------------- Scheduled Regressions & Webhook -------------------------
+    @app.get("/api/schedules", dependencies=[Depends(require_admin)])
+    async def list_schedules():
+        return {"items": [s.model_dump(mode="json") for s in repo.list_schedules()]}
+
+    @app.post("/api/schedules", dependencies=[Depends(require_admin)])
+    async def create_schedule(payload: EvalScheduleCreate):
+        if repo.get_agent(payload.agent_id) is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        return repo.create_schedule(payload).model_dump(mode="json")
+
+    @app.patch("/api/schedules/{schedule_id}", dependencies=[Depends(require_admin)])
+    async def update_schedule(schedule_id: str, payload: EvalScheduleUpdate):
+        s = repo.update_schedule(schedule_id, payload)
+        if s is None:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        return s.model_dump(mode="json")
+
+    @app.delete("/api/schedules/{schedule_id}", dependencies=[Depends(require_admin)])
+    async def delete_schedule(schedule_id: str):
+        if not repo.delete_schedule(schedule_id):
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        return {"deleted": True, "id": schedule_id}
+
+    @app.post("/api/schedules/{schedule_id}/trigger", dependencies=[Depends(require_admin)])
+    async def trigger_schedule_now(schedule_id: str):
+        res = await _execute_schedule(schedule_id)
+        if res is None:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+        return res
 
     # ------------------------- Eval Agent -------------------------
     @app.post("/api/eval-agent/generate-cases", dependencies=[Depends(require_admin)])

@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from 'react';
+import { evalApi } from '../api';
 import { tr } from '../i18n';
-import type { AgentItem, EvalRunInfo, LangMode, RunDiffResponse } from '../types';
+import type { AgentItem, EvalRunInfo, LangMode, PairwiseCompareResponse, RunDiffResponse, ToastKind } from '../types';
 
 interface CompareViewProps {
   lang: LangMode;
@@ -8,15 +9,19 @@ interface CompareViewProps {
   runs: EvalRunInfo[];
   agents: AgentItem[];
   onCompareRuns: (baselineId: string, currentId: string) => void;
+  onToast: (msg: string, kind?: ToastKind) => void;
 }
 
-export function CompareView({ lang, diff, runs, agents, onCompareRuns }: CompareViewProps) {
+export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }: CompareViewProps) {
   const completedRuns = runs.filter((r) => r.status === 'completed');
   const [baselineId, setBaselineId] = useState(diff?.baseline_run_id || '');
   const [currentId, setCurrentId] = useState(diff?.current_run_id || '');
   const [expandedCaseId, setExpandedCaseId] = useState<string | null>(null);
+  const [pairwise, setPairwise] = useState<PairwiseCompareResponse | null>(null);
+  const [runningPairwise, setRunningPairwise] = useState(false);
 
   useEffect(() => {
+    setPairwise(null);
     if (diff) {
       setBaselineId(diff.baseline_run_id);
       setCurrentId(diff.current_run_id);
@@ -26,6 +31,26 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
     }
   }, [diff, completedRuns]);
 
+  const handleRunPairwise = async () => {
+    if (!baselineId || !currentId) return;
+    setRunningPairwise(true);
+    try {
+      const res = await evalApi.pairwiseCompareRuns(currentId, baselineId);
+      setPairwise(res);
+      onToast(
+        lang === 'zh'
+          ? `盲测完成：当前胜出 ${res.b_wins} · 基线胜出 ${res.a_wins} · 平局 ${res.ties}`
+          : `Pairwise done: B wins ${res.b_wins}, A wins ${res.a_wins}, Ties ${res.ties}`,
+        'success',
+      );
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    } finally {
+      setRunningPairwise(false);
+    }
+  };
+
+  const pairwiseMap = new Map((pairwise?.items || []).map((x) => [x.case_id, x]));
   const agentNameMap = new Map(agents.map((a) => [a.id, a.short_name]));
   const formatRunOption = (r: EvalRunInfo) => {
     const aName = agentNameMap.get(r.agent_id) || r.agent_id;
@@ -44,11 +69,11 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
       <div className="card anim-in" style={{ padding: '20px 24px', marginBottom: 16 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 650 }}>{tr(lang, 'compareTitle')}</h2>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>{tr(lang, 'compareTitle')}</h2>
             <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 3 }}>
               {lang === 'zh'
-                ? '自由选择任意两次历史评测（支持跨 Agent 横评），点击任意行展开回答与归因对比。'
-                : 'Select any two completed runs (including cross-Agent) and click a row to inspect answer diffs.'}
+                ? '自由选择任意两次历史评测（支持跨 Agent 横评），支持 AI 盲测胜率对比，点击行展开回答 Diff。'
+                : 'Select any two runs for side-by-side diff or AI Pairwise blind win-rate comparison.'}
             </div>
           </div>
           {diff && (
@@ -68,6 +93,21 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
                   Cost Δ {diff.total_cost_delta_usd >= 0 ? '+' : '-'}${Math.abs(diff.total_cost_delta_usd).toFixed(4)}
                 </span>
               )}
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ padding: '6px 13px', fontSize: 12 }}
+                disabled={runningPairwise || !baselineId || !currentId}
+                onClick={() => void handleRunPairwise()}
+              >
+                {runningPairwise
+                  ? lang === 'zh'
+                    ? 'AI 盲测裁决中...'
+                    : 'Running Pairwise...'
+                  : lang === 'zh'
+                    ? 'AI 盲测胜率 (A vs B)'
+                    : 'Run Pairwise A vs B'}
+              </button>
             </div>
           )}
         </div>
@@ -75,7 +115,7 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
         {completedRuns.length >= 2 && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 14, flexWrap: 'wrap' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--ink-secondary)' }}>
-              <span>{tr(lang, 'baseline')}:</span>
+              <span>{tr(lang, 'baseline')} (A):</span>
               <select
                 className="input"
                 style={{ width: 'auto', minWidth: 240, padding: '6px 10px', fontSize: 12 }}
@@ -95,7 +135,7 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
             </label>
             <span style={{ color: 'var(--ink-muted)' }}>→</span>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--ink-secondary)' }}>
-              <span>{tr(lang, 'current')}:</span>
+              <span>{tr(lang, 'current')} (B):</span>
               <select
                 className="input"
                 style={{ width: 'auto', minWidth: 240, padding: '6px 10px', fontSize: 12 }}
@@ -117,6 +157,36 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
         )}
       </div>
 
+      {pairwise && (
+        <div className="card anim-in" style={{ padding: '16px 22px', marginBottom: 16, borderTop: '2px solid var(--slate-indigo)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 650 }}>
+              {lang === 'zh' ? 'Pairwise 盲测胜率结果（当前 B vs 基线 A）' : 'Pairwise Blind Win-Rate (Current B vs Baseline A)'}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <span className="chip chip-jade mono">
+                {lang === 'zh' ? '当前 B 胜出' : 'B Wins'}: {pairwise.b_wins} ({pairwise.b_win_rate}%)
+              </span>
+              <span className="chip chip-rose mono">
+                {lang === 'zh' ? '基线 A 胜出' : 'A Wins'}: {pairwise.a_wins}
+              </span>
+              <span className="chip mono">
+                {lang === 'zh' ? '平局' : 'Ties'}: {pairwise.ties}
+              </span>
+            </div>
+          </div>
+          <div style={{ display: 'flex', height: 8, borderRadius: 999, overflow: 'hidden', background: 'var(--bg-subtle)' }}>
+            {pairwise.total_compared > 0 && (
+              <>
+                <div style={{ width: `${(pairwise.b_wins / pairwise.total_compared) * 100}%`, background: 'var(--jade)' }} />
+                <div style={{ width: `${(pairwise.ties / pairwise.total_compared) * 100}%`, background: 'var(--stone-bar)' }} />
+                <div style={{ width: `${(pairwise.a_wins / pairwise.total_compared) * 100}%`, background: 'var(--rose)' }} />
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {!diff ? (
         <div className="card anim-in" style={{ padding: '40px 24px', textAlign: 'center', color: 'var(--ink-muted)' }}>
           {lang === 'zh'
@@ -129,9 +199,10 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
             <thead>
               <tr>
                 <th>{tr(lang, 'thCase')}</th>
-                <th>{tr(lang, 'baseline')}</th>
-                <th>{tr(lang, 'current')}</th>
+                <th>{tr(lang, 'baseline')} (A)</th>
+                <th>{tr(lang, 'current')} (B)</th>
                 <th>{lang === 'zh' ? '变化' : 'Delta'}</th>
+                {pairwise && <th>{lang === 'zh' ? '盲测胜者' : 'Pairwise'}</th>}
                 <th>{lang === 'zh' ? '耗时变化' : 'Latency Δ'}</th>
                 <th>{lang === 'zh' ? 'Token 变化' : 'Tokens Δ'}</th>
                 <th>{lang === 'zh' ? '成本变化' : 'Cost Δ'}</th>
@@ -141,6 +212,7 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
               {diff.items.map((it) => {
                 const cls = it.delta === 'fixed' ? 'chip-jade' : it.delta === 'regression' || it.delta === 'still_fail' ? 'chip-rose' : '';
                 const isExpanded = expandedCaseId === it.case_id;
+                const pw = pairwiseMap.get(it.case_id);
                 return (
                   <Fragment key={it.case_id}>
                     <tr
@@ -171,6 +243,17 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
                       <td>
                         <span className={`chip ${cls}`}>{deltaMap[it.delta] || it.delta}</span>
                       </td>
+                      {pairwise && (
+                        <td>
+                          {pw ? (
+                            <span className={`chip ${pw.winner === 'B' ? 'chip-jade' : pw.winner === 'A' ? 'chip-rose' : ''}`} title={pw.reason}>
+                              {pw.winner === 'B' ? (lang === 'zh' ? '当前 B 胜' : 'B Wins') : pw.winner === 'A' ? (lang === 'zh' ? '基线 A 胜' : 'A Wins') : lang === 'zh' ? '平局' : 'Tie'}
+                            </span>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                      )}
                       <td className="mono">
                         {it.latency_delta_ms >= 0 ? '+' : ''}
                         {it.latency_delta_ms}ms
@@ -185,11 +268,17 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
                     </tr>
                     {isExpanded && (
                       <tr>
-                        <td colSpan={7} style={{ background: 'var(--bg-subtle)', padding: '14px 18px' }}>
+                        <td colSpan={pairwise ? 8 : 7} style={{ background: 'var(--bg-subtle)', padding: '14px 18px' }}>
+                          {pw && (
+                            <div style={{ marginBottom: 10, fontSize: 12, color: 'var(--slate-indigo)', fontWeight: 500 }}>
+                              {lang === 'zh' ? 'AI 盲测裁决理由：' : 'Pairwise Reason: '}
+                              {pw.reason}
+                            </div>
+                          )}
                           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 14 }}>
                             <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-card)', border: '1px solid var(--border-soft)' }}>
                               <div style={{ fontSize: 11, fontWeight: 650, color: 'var(--ink-muted)', marginBottom: 6 }}>
-                                {tr(lang, 'baseline')} ({diff.baseline_run_id})
+                                {tr(lang, 'baseline')} A ({diff.baseline_run_id})
                               </div>
                               {it.baseline_diagnosis && (
                                 <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginBottom: 6 }}>
@@ -203,7 +292,7 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns }: Compare
                             </div>
                             <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-card)', border: '1px solid var(--border-soft)' }}>
                               <div style={{ fontSize: 11, fontWeight: 650, color: 'var(--slate-indigo)', marginBottom: 6 }}>
-                                {tr(lang, 'current')} ({diff.current_run_id})
+                                {tr(lang, 'current')} B ({diff.current_run_id})
                               </div>
                               {it.current_diagnosis && (
                                 <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginBottom: 6 }}>

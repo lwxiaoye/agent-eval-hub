@@ -229,14 +229,14 @@ export function ReviewView({
       <div className="review-hero anim-in">
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, letterSpacing: '-0.02em', color: 'var(--hero-ink)' }}>
+            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700, letterSpacing: '-0.02em', color: 'var(--ink-primary)' }}>
               {lang === 'zh' ? '人工复核与 AI 裁判' : 'Human Review & AI Judges'}
             </h2>
             <span className="chip chip-indigo" style={{ fontSize: 11 }}>
               {lang === 'zh' ? '3 秒快速质检' : 'Fast QA'}
             </span>
           </div>
-          <div style={{ fontSize: 13, color: 'var(--hero-muted)', marginTop: 5 }}>
+          <div style={{ fontSize: 13, color: 'var(--ink-secondary)', marginTop: 5 }}>
             {lang === 'zh'
               ? '左侧选题目，右侧直接看问答并点「通过 / 失败」；坏案例一键存进回归集，下次自动复测。'
               : 'Pick a case on the left, review the Q&A on the right, and promote bad cases to regression suites.'}

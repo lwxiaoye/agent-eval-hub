@@ -85,6 +85,18 @@ class EvalCase(EvalCaseInput):
     dataset_id: str
 
 
+class EvalCaseUpdate(BaseModel):
+    title: str | None = None
+    dimension: str | None = None
+    actor: str | None = None
+    prompt: str | None = Field(default=None, min_length=1)
+    turns: list[dict[str, str]] | None = None
+    expected_summary: str | None = None
+    gate_label: str | None = None
+    hard_gate: bool | None = None
+    assertions: dict[str, Any] | None = None
+
+
 class DatasetCreate(BaseModel):
     id: str | None = None
     name: str = Field(..., min_length=1, max_length=160)
@@ -405,6 +417,104 @@ class IngestedTraceInfo(BaseModel):
     total_duration_ms: float = 0.0
     total_tokens: int = 0
     estimated_cost_usd: float = 0.0
+    online_passed: bool | None = None
+    online_scores: list[ScoreItem] = Field(default_factory=list)
     spans: list[SpanRecord] = Field(default_factory=list)
     resource_attributes: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class OnlineEvalRuleCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    service_name: str = "*"
+    sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    judge_template_id: str
+    auto_enqueue_on_fail: bool = True
+    webhook_url: str = ""
+    enabled: bool = True
+
+
+class OnlineEvalRuleUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    service_name: str | None = None
+    sample_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    judge_template_id: str | None = None
+    auto_enqueue_on_fail: bool | None = None
+    webhook_url: str | None = None
+    enabled: bool | None = None
+
+
+class OnlineEvalRuleInfo(BaseModel):
+    id: str
+    name: str
+    service_name: str = "*"
+    sample_rate: float = 1.0
+    judge_template_id: str
+    auto_enqueue_on_fail: bool = True
+    webhook_url: str = ""
+    enabled: bool = True
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class EvalScheduleCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    agent_id: str
+    dataset_ids: list[str] = Field(..., min_length=1)
+    interval_minutes: int = Field(default=60, ge=1, le=10080)
+    repeat_k: int = Field(default=1, ge=1, le=5)
+    grader_mode: Literal["rules", "hybrid"] = "rules"
+    judge_template_ids: list[str] = Field(default_factory=list)
+    webhook_url: str = ""
+    alert_on_fail_only: bool = True
+    enabled: bool = True
+
+
+class EvalScheduleUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    dataset_ids: list[str] | None = None
+    interval_minutes: int | None = Field(default=None, ge=1, le=10080)
+    repeat_k: int | None = Field(default=None, ge=1, le=5)
+    grader_mode: Literal["rules", "hybrid"] | None = None
+    judge_template_ids: list[str] | None = None
+    webhook_url: str | None = None
+    alert_on_fail_only: bool | None = None
+    enabled: bool | None = None
+
+
+class EvalScheduleInfo(BaseModel):
+    id: str
+    name: str
+    agent_id: str
+    dataset_ids: list[str]
+    interval_minutes: int = 60
+    repeat_k: int = 1
+    grader_mode: Literal["rules", "hybrid"] = "rules"
+    judge_template_ids: list[str] = Field(default_factory=list)
+    webhook_url: str = ""
+    alert_on_fail_only: bool = True
+    enabled: bool = True
+    last_run_at: datetime | None = None
+    last_run_id: str | None = None
+    last_status: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class PairwiseItem(BaseModel):
+    case_id: str
+    case_title: str
+    winner: Literal["A", "B", "tie"]
+    reason: str
+    baseline_passed: bool
+    current_passed: bool
+
+
+class PairwiseCompareResponse(BaseModel):
+    baseline_run_id: str
+    current_run_id: str
+    total_compared: int
+    a_wins: int
+    b_wins: int
+    ties: int
+    b_win_rate: float
+    items: list[PairwiseItem]

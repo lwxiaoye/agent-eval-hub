@@ -1,16 +1,105 @@
+import { useCallback, useEffect, useState } from 'react';
+import { evalApi } from '../api';
 import { PROTO_LABELS, tr } from '../i18n';
-import type { AgentItem, LangMode } from '../types';
+import type { AgentItem, DatasetInfo, EvalScheduleInfo, LangMode, ToastKind } from '../types';
 
 interface AgentsViewProps {
   lang: LangMode;
   agents: AgentItem[];
+  datasets: DatasetInfo[];
   onOpenNew: () => void;
   onEditAgent: (a: AgentItem) => void;
   onTestConn: (a: AgentItem) => void;
   onEvaluateAgent: (id: string) => void;
+  onRefreshAll: () => Promise<void>;
+  onToast: (msg: string, kind?: ToastKind) => void;
 }
 
-export function AgentsView({ lang, agents, onOpenNew, onEditAgent, onTestConn, onEvaluateAgent }: AgentsViewProps) {
+export function AgentsView({
+  lang,
+  agents,
+  datasets,
+  onOpenNew,
+  onEditAgent,
+  onTestConn,
+  onEvaluateAgent,
+  onRefreshAll,
+  onToast,
+}: AgentsViewProps) {
+  const [schedules, setSchedules] = useState<EvalScheduleInfo[]>([]);
+  const [showSchedForm, setShowSchedForm] = useState(false);
+  const [sName, setSName] = useState('');
+  const [sAgentId, setSAgentId] = useState(agents[0]?.id || '');
+  const [sDatasetId, setSDatasetId] = useState(datasets[0]?.id || 'sys-rag-core');
+  const [sInterval, setSInterval] = useState('60');
+  const [sWebhook, setSWebhook] = useState('');
+  const [triggeringId, setTriggeringId] = useState<string | null>(null);
+
+  const loadSchedules = useCallback(async () => {
+    try {
+      const res = await evalApi.listSchedules();
+      setSchedules(res.items);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSchedules();
+  }, [loadSchedules]);
+
+  const handleCreateSchedule = async () => {
+    if (!sName.trim() || !sAgentId) {
+      onToast(lang === 'zh' ? '请填写任务名称并选择 Agent' : 'Name and Agent required', 'error');
+      return;
+    }
+    try {
+      await evalApi.createSchedule({
+        name: sName.trim(),
+        agent_id: sAgentId,
+        dataset_ids: [sDatasetId],
+        interval_minutes: Math.max(1, Number(sInterval) || 60),
+        webhook_url: sWebhook.trim(),
+        alert_on_fail_only: true,
+      });
+      setSName('');
+      setSWebhook('');
+      setShowSchedForm(false);
+      await loadSchedules();
+      onToast(lang === 'zh' ? '定时回归任务已创建' : 'Schedule created', 'success');
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleTriggerSchedule = async (id: string) => {
+    setTriggeringId(id);
+    try {
+      const run = await evalApi.triggerSchedule(id);
+      await loadSchedules();
+      await onRefreshAll();
+      onToast(
+        lang === 'zh'
+          ? `定时回归立即执行完成 · 通过率 ${run.summary.pass_rate}%`
+          : `Schedule triggered · Pass Rate ${run.summary.pass_rate}%`,
+        run.summary.hard_gates_all_pass ? 'success' : 'error',
+      );
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    } finally {
+      setTriggeringId(null);
+    }
+  };
+
+  const handleDeleteSchedule = async (id: string) => {
+    try {
+      await evalApi.deleteSchedule(id);
+      await loadSchedules();
+      onToast(lang === 'zh' ? '已删除定时任务' : 'Schedule deleted', 'info');
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    }
+  };
   const renderAuthBadge = (a: AgentItem) => {
     if (a.protocol === 'demo_mock') {
       return <span className="chip chip-indigo">{lang === 'zh' ? '本地模拟' : 'Local Demo'}</span>;
@@ -157,6 +246,131 @@ export function AgentsView({ lang, agents, onOpenNew, onEditAgent, onTestConn, o
             </article>
           );
         })}
+      </div>
+
+      {/* Scheduled Regression & Webhook Alerts */}
+      <div className="card anim-in" style={{ padding: '20px 24px', marginTop: 22 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
+              {lang === 'zh' ? '定时回归与 Webhook 告警' : 'Scheduled Regressions & Webhook Alerts'}
+            </h3>
+            <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', marginTop: 3 }}>
+              {lang === 'zh'
+                ? '按固定周期自动重跑核心评测集，硬门禁失败时自动推送告警至飞书 / 钉钉 / Slack Webhook。'
+                : 'Run regression suites on a schedule and notify Feishu / DingTalk / Slack webhooks on failure.'}
+            </div>
+          </div>
+          <button type="button" className="btn-primary" style={{ fontSize: 12, padding: '7px 13px' }} onClick={() => setShowSchedForm((v) => !v)}>
+            {showSchedForm ? (lang === 'zh' ? '收起表单' : 'Close') : lang === 'zh' ? '+ 新建定时回归' : '+ New Schedule'}
+          </button>
+        </div>
+
+        {showSchedForm && (
+          <div style={{ padding: '16px 18px', borderRadius: 12, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)', marginBottom: 16 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10, marginBottom: 10 }}>
+              <div>
+                <label className="field-label">{lang === 'zh' ? '任务名称' : 'Schedule Name'}</label>
+                <input className="input" style={{ background: 'var(--bg-card)' }} value={sName} onChange={(e) => setSName(e.target.value)} placeholder="如：每小时 RAG 核心巡检" />
+              </div>
+              <div>
+                <label className="field-label">{lang === 'zh' ? '目标 Agent' : 'Target Agent'}</label>
+                <select className="input" style={{ background: 'var(--bg-card)' }} value={sAgentId} onChange={(e) => setSAgentId(e.target.value)}>
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.short_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="field-label">{lang === 'zh' ? '评测集' : 'Dataset'}</label>
+                <select className="input" style={{ background: 'var(--bg-card)' }} value={sDatasetId} onChange={(e) => setSDatasetId(e.target.value)}>
+                  {datasets.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="field-label">{lang === 'zh' ? '周期（分钟）' : 'Interval (min)'}</label>
+                <input className="input mono" style={{ background: 'var(--bg-card)' }} type="number" min="1" value={sInterval} onChange={(e) => setSInterval(e.target.value)} />
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+              <div style={{ flex: 1, minWidth: 240 }}>
+                <label className="field-label">{lang === 'zh' ? '告警 Webhook URL（可选）' : 'Webhook URL (Optional)'}</label>
+                <input className="input" style={{ background: 'var(--bg-card)' }} value={sWebhook} onChange={(e) => setSWebhook(e.target.value)} placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+              </div>
+              <button type="button" className="btn-primary" style={{ padding: '8px 16px' }} onClick={() => void handleCreateSchedule()}>
+                {lang === 'zh' ? '保存定时任务' : 'Save Schedule'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {schedules.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', padding: '12px 0' }}>
+            {lang === 'zh' ? '暂无定时回归任务，点击右上角「+ 新建定时回归」创建。' : 'No scheduled regressions yet.'}
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {schedules.map((sc) => (
+              <div
+                key={sc.id}
+                style={{
+                  padding: '12px 16px',
+                  borderRadius: 12,
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-soft)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 14 }}>{sc.name}</strong>
+                    <span className="chip mono">每 {sc.interval_minutes} 分钟</span>
+                    <span className="chip chip-indigo mono">{sc.agent_id}</span>
+                    {sc.last_status && (
+                      <span className={`chip ${sc.last_status === 'pass' ? 'chip-jade' : 'chip-rose'}`}>
+                        {sc.last_status === 'pass' ? (lang === 'zh' ? '上次通过' : 'Last PASS') : lang === 'zh' ? '上次告警' : 'Last FAIL'}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 4 }}>
+                    {lang === 'zh' ? '评测集：' : 'Suites: '}
+                    {sc.dataset_ids.join(', ')}
+                    {sc.webhook_url ? ' · Webhook 已配置' : ''}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ padding: '5px 11px', fontSize: 12 }}
+                    disabled={triggeringId === sc.id}
+                    onClick={() => void handleTriggerSchedule(sc.id)}
+                  >
+                    {triggeringId === sc.id ? (lang === 'zh' ? '执行中...' : 'Running...') : lang === 'zh' ? '立即执行' : 'Run Now'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ padding: '5px 9px', fontSize: 12, color: 'var(--rose)' }}
+                    onClick={() => void handleDeleteSchedule(sc.id)}
+                  >
+                    {lang === 'zh' ? '删除' : 'Del'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </>
   );
