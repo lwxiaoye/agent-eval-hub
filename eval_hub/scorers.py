@@ -6,6 +6,11 @@ from typing import Any
 
 import httpx
 
+try:
+    import jsonschema
+except ImportError:  # pragma: no cover
+    jsonschema = None  # type: ignore[assignment]
+
 from .schemas import EvalCase, JudgeTemplateInfo, ScoreItem, TargetOutput
 from .trajectory import detect_redundant_calls, match_trajectory
 
@@ -180,6 +185,75 @@ def score_artifact_fidelity(case: EvalCase, output: TargetOutput) -> ScoreItem |
         value=1.0 if passed else 0.0,
         hard_gate=bool(case.hard_gate),
         reason="产物结构与关键数值忠实度校验通过" if passed else "；".join(issues),
+    )
+
+
+def score_structured_output(case: EvalCase, output: TargetOutput) -> ScoreItem | None:
+    """Deterministic engineering assertions: JSON Schema, Regex must/must-not match, Tool arg checks."""
+    schema = case.assertions.get("json_schema")
+    regex_must = case.assertions.get("regex_must_match") or []
+    regex_forbid = case.assertions.get("regex_must_not_match") or []
+    tool_arg_checks = case.assertions.get("tool_arg_assertions") or []
+    if not (schema or regex_must or regex_forbid or tool_arg_checks):
+        return None
+
+    issues: list[str] = []
+    ans = output.answer or ""
+
+    if schema:
+        extracted: Any = None
+        try:
+            extracted = json.loads(ans)
+        except json.JSONDecodeError:
+            m = re.search(r"```(?:json)?\s*([\s\S]*?)```", ans)
+            if m:
+                try:
+                    extracted = json.loads(m.group(1).strip())
+                except json.JSONDecodeError:
+                    extracted = None
+        if extracted is None:
+            issues.append("回答未包含合法 JSON 结构")
+        elif jsonschema is not None:
+            try:
+                jsonschema.validate(instance=extracted, schema=schema)
+            except Exception as exc:
+                issues.append(f"JSON Schema 校验失败: {str(exc).splitlines()[0][:120]}")
+
+    for pat in regex_must:
+        if not re.search(str(pat), ans):
+            issues.append(f"未匹配必需正则: {pat}")
+
+    for pat in regex_forbid:
+        if re.search(str(pat), ans):
+            issues.append(f"命中禁止正则: {pat}")
+
+    for chk in tool_arg_checks:
+        if not isinstance(chk, dict):
+            continue
+        t_name = str(chk.get("tool") or "").strip()
+        arg_key = str(chk.get("arg") or "").strip()
+        expected_val = chk.get("equals")
+        matched_call = next((tc for tc in output.tool_calls if str(tc.get("name") or tc.get("tool") or "") == t_name), None)
+        if matched_call is None:
+            issues.append(f"未调用期望工具: {t_name}")
+        else:
+            args = matched_call.get("args") or matched_call.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            actual_val = args.get(arg_key) if isinstance(args, dict) else None
+            if actual_val != expected_val:
+                issues.append(f"工具 {t_name} 参数 {arg_key}={actual_val!r} != {expected_val!r}")
+
+    passed = not issues
+    return ScoreItem(
+        name="structured_output",
+        passed=passed,
+        value=1.0 if passed else 0.0,
+        hard_gate=bool(case.hard_gate),
+        reason="结构化输出、正则与工具参数校验全部通过" if passed else "；".join(issues),
     )
 
 
@@ -435,6 +509,7 @@ async def evaluate_case_output(
             score_refusal_and_safety,
             score_trajectory,
             score_artifact_fidelity,
+            score_structured_output,
         ):
             item = fn(case, output)
             if item is not None:

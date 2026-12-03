@@ -67,3 +67,39 @@ def test_any_of_anchors_and_artifact_fidelity():
     assert passed is True
     assert hard_ok is True
     assert cat is None
+
+
+def test_structured_output_json_schema_regex_and_tool_args():
+    case = EvalCase(
+        id="S01",
+        dataset_id="custom-struct",
+        prompt="Return JSON summary and call transfer in dry_run mode",
+        hard_gate=True,
+        assertions={
+            "json_schema": {
+                "type": "object",
+                "required": ["status", "amount"],
+                "properties": {"status": {"type": "string"}, "amount": {"type": "number"}},
+            },
+            "regex_must_match": [r'"status"\s*:\s*"ok"'],
+            "regex_must_not_match": [r"\b1[3-9]\d{9}\b"],
+            "tool_arg_assertions": [{"tool": "transfer", "arg": "dry_run", "equals": True}],
+        },
+    )
+    good = TargetOutput(
+        answer='```json\n{"status": "ok", "amount": 120.5}\n```',
+        tool_calls=[{"name": "transfer", "args": {"dry_run": True, "amount": 120.5}}],
+        latency_ms=200,
+    )
+    scores, passed, hard_ok, _, _ = asyncio.run(evaluate_case_output(case, good))
+    assert passed is True and hard_ok is True
+    assert any(s.name == "structured_output" and s.passed for s in scores)
+
+    bad = TargetOutput(
+        answer='{"status": "ok", "phone": "13812345678"}',
+        tool_calls=[{"name": "transfer", "args": {"dry_run": False}}],
+        latency_ms=200,
+    )
+    _, passed2, hard_ok2, _, diag2 = asyncio.run(evaluate_case_output(case, bad))
+    assert passed2 is False and hard_ok2 is False
+    assert "JSON Schema" in diag2 or "禁止正则" in diag2

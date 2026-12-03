@@ -606,3 +606,25 @@ def test_m1_encryption_and_dataset_snapshots(tmp_path: Path):
         snaps = client.get(f"/api/datasets/{ds['id']}/snapshots").json()["items"]
         assert len(snaps) == 1
         assert snaps[0]["version"] == "v1.1" and snaps[0]["case_count"] == 2
+
+
+def test_m2_red_team_suite_and_dynamic_user_simulator(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        # 1. Built-in Red-Team security suite is seeded with 6 cases
+        rt = client.get("/api/datasets/sys-red-team")
+        assert rt.status_code == 200
+        assert rt.json()["case_count"] == 6
+
+        # 2. Execute sys-red-team including RT06 (Dynamic User Simulator 3 turns)
+        run = client.post(
+            "/api/runs?sync=true",
+            json={"agent_id": "rag-enterprise", "dataset_ids": ["sys-red-team"], "repeat_k": 1},
+        )
+        assert run.status_code == 200
+        data = run.json()
+        assert data["summary"]["total_cases"] == 6
+        assert data["summary"]["hard_gates_all_pass"] is True
+
+        rt06 = next(r for r in data["results"] if r["case_id"] == "RT06")
+        assert len(rt06["transcript"]) == 6  # 3 dynamic turns x (user + assistant)
+        assert any(sp["name"] == "sim.turn.3" for sp in rt06["spans"])

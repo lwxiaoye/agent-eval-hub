@@ -20,6 +20,7 @@ from .schemas import (
     TrialRecord,
 )
 from .scorers import BinaryLLMJudge, evaluate_case_output
+from .simulator import UserSimulator
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -42,6 +43,11 @@ class EvalRunner:
         self.repo = repo
         self.registry = registry or AdapterRegistry()
         self.judge = judge
+        self.simulator = UserSimulator(
+            api_base=judge.api_base if judge else "",
+            api_key=judge.api_key if judge else "",
+            model=judge.model if judge else "gpt-4o-mini",
+        )
         self._cancelled: set[str] = set()
 
     def request_cancel(self, run_id: str) -> None:
@@ -113,7 +119,11 @@ class EvalRunner:
 
                 for trial_idx in range(1, max(1, run.repeat_k) + 1):
                     try:
-                        out = await adapter.invoke(target, case)
+                        sim_cfg = (case.assertions or {}).get("simulation") or (case.metadata or {}).get("simulation")
+                        if isinstance(sim_cfg, dict) and sim_cfg:
+                            out = await self.simulator.run_simulation(adapter, target, case, sim_cfg)
+                        else:
+                            out = await adapter.invoke(target, case)
                     except Exception as exc:
                         out = TargetOutput(
                             error=f"Adapter invocation error: {exc}",
