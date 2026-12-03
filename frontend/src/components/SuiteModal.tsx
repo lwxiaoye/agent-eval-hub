@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { evalApi } from '../api';
 import { tr } from '../i18n';
-import type { AgentItem, DatasetInfo, EvalCase, LangMode, ToastKind } from '../types';
+import type { AgentItem, DatasetInfo, DatasetSnapshotSummary, EvalCase, LangMode, ToastKind } from '../types';
 
 interface SuiteModalProps {
   lang: LangMode;
@@ -27,6 +27,22 @@ export function SuiteModal({ lang, dataset, activeAgent, onClose, onBind, onRun,
   const [editPrompt, setEditPrompt] = useState('');
   const [editExpected, setEditExpected] = useState('');
   const [editHardGate, setEditHardGate] = useState(false);
+  const [showSnapshots, setShowSnapshots] = useState(false);
+  const [snapshots, setSnapshots] = useState<DatasetSnapshotSummary[]>([]);
+  const backdropDownRef = useRef(false);
+
+  const loadSnapshots = async (dsId: string) => {
+    try {
+      const res = await evalApi.listDatasetSnapshots(dsId);
+      setSnapshots(res.items);
+    } catch {
+      setSnapshots([]);
+    }
+  };
+
+  useEffect(() => {
+    if (!isSys) void loadSnapshots(curDs.id);
+  }, [curDs.id, curDs.case_count, isSys]);
 
   const handleAddCase = async () => {
     if (!newPrompt.trim()) {
@@ -88,7 +104,16 @@ export function SuiteModal({ lang, dataset, activeAgent, onClose, onBind, onRun,
   };
 
   return (
-    <div className="modal-wrap" onClick={onClose}>
+    <div
+      className="modal-wrap"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) onClose();
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal-box" style={{ width: 'min(780px, 96vw)' }} onClick={(e) => e.stopPropagation()}>
         <div style={{ padding: '18px 22px', borderBottom: '1px solid var(--border-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <div>
@@ -104,9 +129,19 @@ export function SuiteModal({ lang, dataset, activeAgent, onClose, onBind, onRun,
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {!isSys && (
-              <button type="button" className="btn-primary" style={{ padding: '6px 11px', fontSize: 12 }} onClick={() => setAdding((v) => !v)}>
-                {adding ? (lang === 'zh' ? '收起' : 'Cancel') : lang === 'zh' ? '+ 新增题目' : '+ Add Case'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ padding: '6px 10px', fontSize: 12 }}
+                  onClick={() => setShowSnapshots((v) => !v)}
+                >
+                  {lang === 'zh' ? `版本历史 (${snapshots.length})` : `History (${snapshots.length})`}
+                </button>
+                <button type="button" className="btn-primary" style={{ padding: '6px 11px', fontSize: 12 }} onClick={() => setAdding((v) => !v)}>
+                  {adding ? (lang === 'zh' ? '收起' : 'Cancel') : lang === 'zh' ? '+ 新增题目' : '+ Add Case'}
+                </button>
+              </>
             )}
             <button type="button" className="btn-ghost" onClick={onClose} style={{ padding: '5px 10px' }}>
               ✕
@@ -116,6 +151,33 @@ export function SuiteModal({ lang, dataset, activeAgent, onClose, onBind, onRun,
 
         <div style={{ padding: '18px 22px', overflowY: 'auto', flex: 1 }}>
           <p style={{ margin: '0 0 14px', fontSize: 13, color: 'var(--ink-secondary)' }}>{curDs.description}</p>
+
+          {showSnapshots && !isSys && (
+            <div style={{ padding: '12px 14px', borderRadius: 12, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)', marginBottom: 14 }}>
+              <div style={{ fontSize: 12, fontWeight: 650, color: 'var(--ink-secondary)', marginBottom: 8 }}>
+                {lang === 'zh' ? '数据集版本快照（每次增删改自动留档）' : 'Dataset Version Snapshots'}
+              </div>
+              {snapshots.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                  {lang === 'zh' ? '暂无历史快照，增删或编辑题目后自动生成 v1.x 快照。' : 'No snapshots yet.'}
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 140, overflowY: 'auto' }}>
+                  {snapshots.map((sn) => (
+                    <div key={sn.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12, padding: '6px 10px', borderRadius: 8, background: 'var(--bg-card)', border: '1px solid var(--border-soft)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span className="chip chip-indigo mono" style={{ fontSize: 10.5 }}>{sn.version}</span>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>{sn.id}</span>
+                      </div>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                        {sn.case_count} {lang === 'zh' ? '题' : 'cases'} · {sn.created_at.slice(0, 16).replace('T', ' ')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {adding && !isSys && (
             <div style={{ padding: '14px 16px', borderRadius: 12, background: 'var(--bg-subtle)', border: '1px solid var(--border-strong)', marginBottom: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>

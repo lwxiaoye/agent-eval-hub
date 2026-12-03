@@ -187,6 +187,71 @@ class BaseTargetAdapter(ABC):
         return {"ok": True, "protocol": target.protocol, "endpoint": target.endpoint, "message": "Ready"}
 
 
+def _normalize_openai_endpoint(raw: str) -> str:
+    url = raw.strip().rstrip("/")
+    if not url:
+        return url
+    parsed = urlparse(url)
+    path = (parsed.path or "").rstrip("/")
+    if path.endswith("/chat/completions") or path.endswith("/responses"):
+        return url
+    if path.endswith("/v1") or path.endswith("/compatible-mode/v1"):
+        return f"{url}/chat/completions"
+    if not path:
+        return f"{url}/v1/chat/completions"
+    return url
+
+
+def _extract_answer_text(data: Any, answer_field: str = "answer") -> str:
+    """Recursively extract the primary text reply from common online Agent JSON envelopes."""
+    if isinstance(data, str):
+        return data.strip()
+    if not isinstance(data, dict):
+        return ""
+    # OpenAI-style choices envelope
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            msg = first.get("message") or first.get("delta") or {}
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"].strip():
+                return msg["content"].strip()
+            if isinstance(first.get("text"), str) and first["text"].strip():
+                return first["text"].strip()
+    # Direct candidate keys
+    for key in (answer_field, "answer", "text", "reply", "content", "output", "response", "message"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    # Nested envelope keys (e.g. {"code": 0, "data": {"answer": "..."}})
+    for wrapper in ("data", "result", "output", "response", "payload"):
+        nested = data.get(wrapper)
+        if isinstance(nested, dict):
+            found = _extract_answer_text(nested, answer_field)
+            if found:
+                return found
+    return ""
+
+
+def _parse_sse_text(raw_text: str, answer_field: str = "answer") -> str:
+    chunks: list[str] = []
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(":"):
+            continue
+        data_str = line[5:].strip() if line.startswith("data:") else line
+        if data_str == "[DONE]":
+            break
+        try:
+            obj = json.loads(data_str)
+            piece = _extract_answer_text(obj, answer_field) or str(obj.get("delta") or "")
+            if piece:
+                chunks.append(piece)
+        except json.JSONDecodeError:
+            chunks.append(data_str)
+    return "".join(chunks)
+
+
 def _extract_user_turns(case: EvalCase) -> list[str]:
     """Return ordered user prompts for multi-turn evaluation, or single-turn [case.prompt]."""
     if not case.turns:
@@ -373,8 +438,9 @@ class OpenAICompatAdapter(BaseTargetAdapter):
         last_answer = ""
         root_span_id = uuid.uuid4().hex[:8] if len(user_turns) > 1 else None
 
+        endpoint = _normalize_openai_endpoint(target.endpoint)
         try:
-            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 60.0))) as client:
+            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 60.0)), follow_redirects=True) as client:
                 auth_headers, auth_meta = await resolve_auth_headers(target, client)
                 if auth_meta.get("auth_error"):
                     elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -393,7 +459,7 @@ class OpenAICompatAdapter(BaseTargetAdapter):
                     await _acquire_rate_limit(target)
                     resp = await _post_with_retry(
                         client,
-                        target.endpoint,
+                        endpoint,
                         headers=headers,
                         json_body=payload,
                         max_retries=int(cfg.get("max_retries", 2)),
@@ -463,23 +529,50 @@ class OpenAICompatAdapter(BaseTargetAdapter):
 
     async def health_check(self, target: AgentTarget) -> dict[str, Any]:
         t0 = time.perf_counter()
+        cfg = target.config or {}
+        endpoint = _normalize_openai_endpoint(target.endpoint)
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
                 auth_headers, auth_meta = await resolve_auth_headers(target, client, force_refresh=True)
                 if auth_meta.get("auth_error"):
-                    return {"ok": False, "endpoint": target.endpoint, "auth_ok": False, "error": auth_meta["auth_error"]}
-                r = await client.options(target.endpoint, headers=auth_headers)
+                    return {"ok": False, "endpoint": endpoint, "auth_ok": False, "error": auth_meta["auth_error"]}
+                headers = {"Content-Type": "application/json", **auth_headers}
+                payload = {
+                    "model": str(cfg.get("model") or "default"),
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 1,
+                    "temperature": 0,
+                }
+                r = await client.post(endpoint, headers=headers, json=payload)
                 ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if r.status_code in (401, 403):
+                    return {
+                        "ok": False,
+                        "status_code": r.status_code,
+                        "latency_ms": ms,
+                        "endpoint": endpoint,
+                        "auth_ok": False,
+                        "error": f"鉴权未通过（HTTP {r.status_code}）：{r.text[:180]}",
+                    }
+                if r.status_code >= 400:
+                    return {
+                        "ok": False,
+                        "status_code": r.status_code,
+                        "latency_ms": ms,
+                        "endpoint": endpoint,
+                        "error": f"接口返回 HTTP {r.status_code}（请检查网址或模型名）：{r.text[:180]}",
+                    }
                 return {
-                    "ok": r.status_code < 500,
+                    "ok": True,
                     "status_code": r.status_code,
                     "latency_ms": ms,
-                    "endpoint": target.endpoint,
+                    "endpoint": endpoint,
                     "auth_type": auth_meta.get("auth_type", "none"),
                     "auth_configured": auth_meta.get("auth_configured", False),
+                    "auth_ok": True,
                 }
         except Exception as exc:
-            return {"ok": False, "endpoint": target.endpoint, "error": str(exc)}
+            return {"ok": False, "endpoint": endpoint, "error": str(exc)}
 
 
 class HttpGenericAdapter(BaseTargetAdapter):
@@ -495,7 +588,7 @@ class HttpGenericAdapter(BaseTargetAdapter):
         timeout_s = float(cfg.get("timeout_s", 60.0))
 
         try:
-            async with httpx.AsyncClient(timeout=timeout_s) as client:
+            async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=True) as client:
                 auth_headers, auth_meta = await resolve_auth_headers(target, client)
                 if auth_meta.get("auth_error"):
                     elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -561,27 +654,37 @@ class HttpGenericAdapter(BaseTargetAdapter):
                         spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name=f"http.auth_denied({resp.status_code})", kind="kb", start_ms=0, duration_ms=elapsed)],
                     )
                 resp.raise_for_status()
-                data = resp.json()
-                answer = ""
-                for key in (answer_field, "text", "reply", "content", "output", "message"):
-                    val = data.get(key)
-                    if isinstance(val, str) and val.strip():
-                        answer = val
-                        break
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "text/event-stream" in ctype:
+                    answer = _parse_sse_text(resp.text, answer_field)
+                    return TargetOutput(
+                        answer=answer or resp.text[:1500],
+                        latency_ms=elapsed,
+                        spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.sse_auto", kind="llm", start_ms=0, duration_ms=elapsed)],
+                    )
+                try:
+                    data = resp.json()
+                except ValueError:
+                    return TargetOutput(
+                        answer=resp.text[:1500],
+                        latency_ms=elapsed,
+                        spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="http.text", kind="llm", start_ms=0, duration_ms=elapsed)],
+                    )
+                answer = _extract_answer_text(data, answer_field)
                 if not answer:
                     answer = json.dumps(data, ensure_ascii=False)[:1500]
-                tool_calls = list(data.get("tool_calls") or data.get("tool_trace") or [])
-                confirmations = data.get("confirmations") or []
-                usage = data.get("usage") or {}
-                total_tokens = int(data.get("total_tokens") or usage.get("total_tokens") or 0)
+                tool_calls = list((data.get("tool_calls") or data.get("tool_trace") or []) if isinstance(data, dict) else [])
+                confirmations = (data.get("confirmations") or []) if isinstance(data, dict) else []
+                usage = (data.get("usage") or {}) if isinstance(data, dict) else {}
+                total_tokens = int((data.get("total_tokens") if isinstance(data, dict) else 0) or usage.get("total_tokens") or 0)
                 return TargetOutput(
                     answer=answer,
-                    retrieved_chunks=list(data.get("retrieved_chunks") or []),
+                    retrieved_chunks=list((data.get("retrieved_chunks") or []) if isinstance(data, dict) else []),
                     tool_calls=tool_calls,
-                    approval_triggered=bool(data.get("approval_triggered", False) or confirmations),
-                    artifacts=list(data.get("artifacts") or []),
+                    approval_triggered=bool((data.get("approval_triggered", False) if isinstance(data, dict) else False) or confirmations),
+                    artifacts=list((data.get("artifacts") or []) if isinstance(data, dict) else []),
                     latency_ms=elapsed,
-                    steps=int(data.get("steps") or max(1, len(tool_calls) + 1)),
+                    steps=int((data.get("steps") if isinstance(data, dict) else 0) or max(1, len(tool_calls) + 1)),
                     prompt_tokens=int(usage.get("prompt_tokens") or 0),
                     completion_tokens=int(usage.get("completion_tokens") or 0),
                     total_tokens=total_tokens,
@@ -597,35 +700,50 @@ class HttpGenericAdapter(BaseTargetAdapter):
 
     async def health_check(self, target: AgentTarget) -> dict[str, Any]:
         t0 = time.perf_counter()
-        parsed = urlparse(target.endpoint)
-        health_url = f"{parsed.scheme}://{parsed.netloc}/health" if parsed.scheme and parsed.netloc else target.endpoint
+        cfg = target.config or {}
+        prompt_field = str(cfg.get("prompt_field") or "message")
+        body = {prompt_field: "ping", "actor": "eval_healthcheck", "dry_run": True, **(cfg.get("extra_body") or {})}
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.get(health_url)
-                ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                if r.status_code >= 500:
-                    return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "endpoint": health_url}
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
                 auth_headers, auth_meta = await resolve_auth_headers(target, client, force_refresh=True)
                 if auth_meta.get("auth_error"):
                     return {
                         "ok": False,
-                        "status_code": r.status_code,
-                        "latency_ms": ms,
-                        "endpoint": health_url,
+                        "endpoint": target.endpoint,
                         "auth_ok": False,
                         "error": auth_meta["auth_error"],
+                    }
+                headers = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true", **auth_headers, **(cfg.get("headers") or {})}
+                r = await client.post(target.endpoint, headers=headers, json=body)
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if r.status_code in (401, 403):
+                    return {
+                        "ok": False,
+                        "status_code": r.status_code,
+                        "latency_ms": ms,
+                        "endpoint": target.endpoint,
+                        "auth_ok": False,
+                        "error": f"鉴权未通过（HTTP {r.status_code}）：{r.text[:180]}",
+                    }
+                if r.status_code >= 400:
+                    return {
+                        "ok": False,
+                        "status_code": r.status_code,
+                        "latency_ms": ms,
+                        "endpoint": target.endpoint,
+                        "error": f"接口返回 HTTP {r.status_code}：{r.text[:180]}",
                     }
                 return {
                     "ok": True,
                     "status_code": r.status_code,
                     "latency_ms": ms,
-                    "endpoint": health_url,
+                    "endpoint": target.endpoint,
                     "auth_type": auth_meta.get("auth_type", "none"),
                     "auth_configured": auth_meta.get("auth_configured", False),
-                    "auth_ok": bool(auth_headers) or auth_meta.get("auth_type") == "none",
+                    "auth_ok": True,
                 }
         except Exception as exc:
-            return {"ok": False, "endpoint": health_url, "error": str(exc)}
+            return {"ok": False, "endpoint": target.endpoint, "error": str(exc)}
 
 
 class McpServerAdapter(BaseTargetAdapter):
@@ -642,9 +760,15 @@ class McpServerAdapter(BaseTargetAdapter):
             "params": {"name": tool_name, "arguments": {"prompt": case.prompt, "actor": case.actor}},
         }
         try:
-            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 30.0))) as client:
-                resp = await client.post(target.endpoint, json=rpc_payload)
+            async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 30.0)), follow_redirects=True) as client:
+                auth_headers, auth_meta = await resolve_auth_headers(target, client)
+                if auth_meta.get("auth_error"):
+                    return TargetOutput(error=auth_meta["auth_error"], denied=True, latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+                headers = {"Content-Type": "application/json", **auth_headers, **(cfg.get("headers") or {})}
+                resp = await client.post(target.endpoint, headers=headers, json=rpc_payload)
                 elapsed = (time.perf_counter() - t0) * 1000.0
+                if resp.status_code in (401, 403):
+                    return TargetOutput(answer=resp.text[:300], denied=True, latency_ms=round(elapsed, 1))
                 resp.raise_for_status()
                 data = resp.json()
                 result = data.get("result") or {}
@@ -661,6 +785,26 @@ class McpServerAdapter(BaseTargetAdapter):
                 )
         except Exception as exc:
             return TargetOutput(error=str(exc), latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+
+    async def health_check(self, target: AgentTarget) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        cfg = target.config or {}
+        rpc_payload = {"jsonrpc": "2.0", "id": "health", "method": "tools/list", "params": {}}
+        try:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+                auth_headers, auth_meta = await resolve_auth_headers(target, client, force_refresh=True)
+                if auth_meta.get("auth_error"):
+                    return {"ok": False, "endpoint": target.endpoint, "auth_ok": False, "error": auth_meta["auth_error"]}
+                headers = {"Content-Type": "application/json", **auth_headers, **(cfg.get("headers") or {})}
+                r = await client.post(target.endpoint, headers=headers, json=rpc_payload)
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if r.status_code in (401, 403):
+                    return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "endpoint": target.endpoint, "auth_ok": False, "error": f"MCP 鉴权失败（HTTP {r.status_code}）"}
+                if r.status_code >= 400:
+                    return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "endpoint": target.endpoint, "error": f"MCP 返回 HTTP {r.status_code}：{r.text[:180]}"}
+                return {"ok": True, "status_code": r.status_code, "latency_ms": ms, "endpoint": target.endpoint, "auth_ok": True}
+        except Exception as exc:
+            return {"ok": False, "endpoint": target.endpoint, "error": str(exc)}
 
 
 class AdapterRegistry:

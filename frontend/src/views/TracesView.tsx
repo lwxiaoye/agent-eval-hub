@@ -9,6 +9,7 @@ import type {
   JudgeTemplateInfo,
   LangMode,
   OnlineEvalRuleInfo,
+  OtlpAnalyticsResponse,
   OtlpThreadInfo,
   ToastKind,
 } from '../types';
@@ -27,6 +28,7 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
   const [tab, setTab] = useState<'eval' | 'otlp' | 'rules'>('eval');
   const [otlpTraces, setOtlpTraces] = useState<IngestedTraceInfo[]>([]);
   const [otlpThreads, setOtlpThreads] = useState<OtlpThreadInfo[]>([]);
+  const [otlpAnalytics, setOtlpAnalytics] = useState<OtlpAnalyticsResponse | null>(null);
   const [otlpMode, setOtlpMode] = useState<'traces' | 'threads'>('traces');
   const [otlpQuery, setOtlpQuery] = useState('');
   const [loadingOtlp, setLoadingOtlp] = useState(false);
@@ -51,14 +53,20 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
   useEffect(() => {
     if (tab === 'otlp') {
       setLoadingOtlp(true);
-      Promise.all([evalApi.listIngestedTraces(50), evalApi.listOtlpThreads(50)])
-        .then(([trRes, thRes]) => {
+      Promise.all([
+        evalApi.listIngestedTraces(50),
+        evalApi.listOtlpThreads(50),
+        evalApi.getOtlpAnalytics(7).catch(() => null),
+      ])
+        .then(([trRes, thRes, anRes]) => {
           setOtlpTraces(trRes.items);
           setOtlpThreads(thRes.items);
+          setOtlpAnalytics(anRes);
         })
         .catch(() => {
           setOtlpTraces([]);
           setOtlpThreads([]);
+          setOtlpAnalytics(null);
         })
         .finally(() => setLoadingOtlp(false));
     } else if (tab === 'rules') {
@@ -228,6 +236,66 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
 
       {tab === 'otlp' && (
         <>
+          {otlpAnalytics && (
+            <div className="card anim-in" style={{ padding: '16px 20px', marginBottom: 14 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 650, color: 'var(--ink-primary)' }}>
+                  {lang === 'zh' ? `生产流量监控看板（近 ${otlpAnalytics.days} 天）` : `Production Analytics (${otlpAnalytics.days}d)`}
+                </div>
+                <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  {lang === 'zh' ? '线上裁决样本' : 'Online Evals'}: {otlpAnalytics.online_eval_count} · Cost: ${otlpAnalytics.total_cost_usd.toFixed(4)}
+                </span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, marginBottom: otlpAnalytics.daily_series.length > 0 ? 14 : 0 }}>
+                <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-subtle)' }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{lang === 'zh' ? '总 Trace 数' : 'Total Traces'}</div>
+                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 3 }}>{otlpAnalytics.total_traces}</div>
+                </div>
+                <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-subtle)' }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{lang === 'zh' ? '异常错误率' : 'Error Rate'}</div>
+                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 3, color: otlpAnalytics.error_rate > 5 ? 'var(--rose)' : 'var(--jade)' }}>
+                    {otlpAnalytics.error_rate.toFixed(1)}%
+                  </div>
+                </div>
+                <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-subtle)' }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{lang === 'zh' ? '平均延迟' : 'Avg Latency'}</div>
+                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 3 }}>
+                    {(otlpAnalytics.avg_latency_ms / 1000).toFixed(2)}s
+                  </div>
+                </div>
+                <div style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-subtle)' }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{lang === 'zh' ? '线上裁决通过率' : 'Online Eval Pass'}</div>
+                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 3, color: 'var(--slate-indigo)' }}>
+                    {otlpAnalytics.online_pass_rate == null ? '—' : `${otlpAnalytics.online_pass_rate.toFixed(1)}%`}
+                  </div>
+                </div>
+              </div>
+              {otlpAnalytics.daily_series.length > 0 && (() => {
+                const maxTraces = Math.max(1, ...otlpAnalytics.daily_series.map((d) => d.traces));
+                return (
+                  <div style={{ display: 'flex', alignItems: 'flex-end', gap: 10, height: 74, paddingTop: 6, borderTop: '1px solid var(--border-soft)' }}>
+                    {otlpAnalytics.daily_series.map((d) => {
+                      const hPct = Math.max(8, Math.round((d.traces / maxTraces) * 46));
+                      const errPct = d.errors > 0 ? Math.max(4, Math.round((d.errors / maxTraces) * 46)) : 0;
+                      return (
+                        <div key={d.date} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }} title={`${d.date}: ${d.traces} traces, ${d.errors} errors, $${d.cost_usd.toFixed(4)}`}>
+                          <div style={{ width: '100%', maxWidth: 34, height: 48, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center' }}>
+                            <div style={{ width: '100%', height: hPct, borderRadius: 6, background: 'var(--slate-indigo)', position: 'relative', overflow: 'hidden' }}>
+                              {errPct > 0 && (
+                                <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: errPct, background: 'var(--rose)' }} />
+                              )}
+                            </div>
+                          </div>
+                          <span className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>{d.date.slice(5)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
             <input
               className="input"

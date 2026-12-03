@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { PROTO_LABELS, tr } from '../i18n';
 import type { AgentItem, DatasetInfo, JudgeTemplateInfo, LangMode } from '../types';
 import { CheckSvg } from './Icons';
@@ -29,6 +29,7 @@ export function RunModal({ lang, agents, datasets, judges, initialAgentId, onClo
   const [repeatK, setRepeatK] = useState(1);
   const [grader, setGrader] = useState<'rules' | 'hybrid'>('rules');
   const [selectedJudges, setSelectedJudges] = useState<string[]>(() => (judges[0] ? [judges[0].id] : []));
+  const backdropDownRef = useRef(false);
 
   const target = agents.find((a) => a.id === targetId) || agents[0];
   const visible = datasets.filter((d) => (suiteFilter === 'all' ? true : d.origin === suiteFilter));
@@ -52,7 +53,16 @@ export function RunModal({ lang, agents, datasets, judges, initialAgentId, onClo
   };
 
   return (
-    <div className="modal-wrap" onClick={onClose}>
+    <div
+      className="modal-wrap"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) onClose();
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal-box" style={{ width: 'min(680px, 95vw)' }} onClick={(e) => e.stopPropagation()}>
         <div style={{ padding: '18px 22px', borderBottom: '1px solid var(--border-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <div>

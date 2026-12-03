@@ -5,6 +5,7 @@ import type {
   AnnotationQueueResponse,
   AnnotationVerdict,
   DatasetInfo,
+  DatasetSnapshotSummary,
   DiagnoseResponse,
   EvalRunInfo,
   EvalScheduleInfo,
@@ -14,6 +15,7 @@ import type {
   JudgeTemplateInfo,
   MatrixCompareResponse,
   OnlineEvalRuleInfo,
+  OtlpAnalyticsResponse,
   OtlpThreadInfo,
   PairwiseCompareResponse,
   PlaygroundRunResponse,
@@ -24,9 +26,19 @@ import type {
   RunStatusResponse,
 } from './types';
 
+let _activeProjectId = '';
+
+export function setApiProjectId(projectId: string) {
+  _activeProjectId = projectId || '';
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const extraHeaders: Record<string, string> = {};
+  if (_activeProjectId && _activeProjectId !== 'default') {
+    extraHeaders['X-Project-Id'] = _activeProjectId;
+  }
   const resp = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...extraHeaders, ...(init?.headers || {}) },
     ...init,
   });
   if (!resp.ok) {
@@ -93,6 +105,8 @@ export const evalApi = {
     repeat_k: number;
     grader_mode: 'rules' | 'hybrid';
     judge_template_ids?: string[];
+    label?: string;
+    system_prompt_override?: string;
   }) => request<EvalRunInfo>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
   getRun: (runId: string) => request<EvalRunInfo>(`/api/runs/${runId}`),
   getRunStatus: (runId: string) => request<RunStatusResponse>(`/api/runs/${runId}/status`),
@@ -207,4 +221,8 @@ export const evalApi = {
   listProjects: () => request<{ items: ProjectInfo[] }>('/api/projects'),
   createProject: (payload: { name: string; description?: string }) =>
     request<ProjectInfo>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
+  listDatasetSnapshots: (datasetId: string) =>
+    request<{ items: DatasetSnapshotSummary[] }>(`/api/datasets/${datasetId}/snapshots`),
+  getOtlpAnalytics: (days = 7) =>
+    request<OtlpAnalyticsResponse>(`/api/otel/analytics?days=${days}`),
 };

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { evalApi } from './api';
+import { evalApi, setApiProjectId } from './api';
 import { AgentModal } from './components/AgentModal';
 import { ImportModal } from './components/ImportModal';
 import { RunModal } from './components/RunModal';
@@ -16,6 +16,7 @@ import type {
   EvalRunInfo,
   JudgeTemplateInfo,
   LangMode,
+  ProjectInfo,
   RunDiffResponse,
   ThemeMode,
   ToastKind,
@@ -33,6 +34,8 @@ export default function App() {
   const [lang, setLang] = useState<LangMode>('zh');
   const [view, setView] = useState<ViewKey>('overview');
   const [dbDialect, setDbDialect] = useState('postgresql');
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>('default');
   const [agents, setAgents] = useState<AgentItem[]>([]);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [judges, setJudges] = useState<JudgeTemplateInfo[]>([]);
@@ -103,14 +106,16 @@ export default function App() {
   const refreshAll = useCallback(
     async (preferAgentId?: string) => {
       try {
-        const [h, ag, ds, runsRes, judgesRes] = await Promise.all([
+        const [h, projRes, ag, ds, runsRes, judgesRes] = await Promise.all([
           evalApi.health(),
+          evalApi.listProjects().catch(() => ({ items: [] as ProjectInfo[] })),
           evalApi.listAgents(),
           evalApi.listDatasets(),
           evalApi.listRuns(undefined, 50),
           evalApi.listJudges(),
         ]);
         setDbDialect(h.database_dialect || 'postgresql');
+        setProjects(projRes.items);
         setAgents(ag.items);
         setDatasets(ds.items);
         setAllRuns(runsRes.items);
@@ -156,6 +161,26 @@ export default function App() {
   const activeAgent = agents.find((a) => a.id === activeAgentId) || agents[0] || null;
   const failCount = activeRun ? (activeRun.results || []).filter((r) => !r.passed).length : 0;
 
+  const handleSelectProject = async (id: string) => {
+    setApiProjectId(id);
+    setActiveProjectId(id);
+    await refreshAll();
+    const proj = projects.find((p) => p.id === id);
+    showToast(lang === 'zh' ? `已切换项目空间：${proj?.name || id}` : `Switched workspace: ${proj?.name || id}`, 'info');
+  };
+
+  const handleCreateProject = async (name: string) => {
+    try {
+      const created = await evalApi.createProject({ name, description: '' });
+      setApiProjectId(created.id);
+      setActiveProjectId(created.id);
+      await refreshAll();
+      showToast(lang === 'zh' ? `已创建项目空间「${created.name}」` : `Created workspace "${created.name}"`, 'success');
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    }
+  };
+
   const handleSelectAgent = async (id: string) => {
     setActiveAgentId(id);
     const target = agents.find((a) => a.id === id) || null;
@@ -178,6 +203,7 @@ export default function App() {
     repeatK: number,
     grader: 'rules' | 'hybrid',
     judgeTemplateIds: string[] = [],
+    options?: { label?: string; systemPromptOverride?: string },
   ) => {
     setRunModalOpen(false);
     setActiveAgentId(agentId);
@@ -188,6 +214,8 @@ export default function App() {
         repeat_k: repeatK,
         grader_mode: grader,
         judge_template_ids: judgeTemplateIds,
+        label: options?.label,
+        system_prompt_override: options?.systemPromptOverride,
       });
       setLiveRun({ title: `${created.label} (${created.id})`, step: created.current_step || '正在执行...', progress: 5 });
 
@@ -299,12 +327,16 @@ export default function App() {
       <Sidebar
         lang={lang}
         view={view}
+        projects={projects}
+        activeProjectId={activeProjectId}
         agents={agents}
         activeAgent={activeAgent}
         datasetCount={datasets.length}
         failCount={failCount}
         dbDialect={dbDialect}
         mobileOpen={mobileOpen}
+        onSelectProject={(id) => void handleSelectProject(id)}
+        onCreateProject={handleCreateProject}
         onSelectAgent={(id) => void handleSelectAgent(id)}
         onSelectView={(v) => {
           setView(v);
@@ -408,6 +440,13 @@ export default function App() {
               onRefreshDatasets={async () => {
                 const res = await evalApi.listDatasets();
                 setDatasets(res.items);
+              }}
+              onLaunchWithPrompt={(agentId, datasetId, promptName, systemPrompt) => {
+                setView('overview');
+                void handleExecuteRun(agentId, [datasetId], 1, 'rules', [], {
+                  label: `Prompt: ${promptName}`,
+                  systemPromptOverride: systemPrompt,
+                });
               }}
               onToast={showToast}
             />

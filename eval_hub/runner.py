@@ -53,7 +53,7 @@ class EvalRunner:
     def request_cancel(self, run_id: str) -> None:
         self._cancelled.add(run_id)
 
-    async def execute_run(self, run_id: str, *, concurrency: int = 4) -> EvalRunInfo:
+    async def execute_run(self, run_id: str, *, concurrency: int = 4, system_prompt_override: str = "") -> EvalRunInfo:
         run = self.repo.get_run(run_id, include_results=False)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
@@ -61,6 +61,10 @@ class EvalRunner:
         if target is None:
             self.repo.update_run_progress(run_id, status="failed", current_step="Agent target not found", finished=True)
             raise ValueError(f"Agent target not found: {run.agent_id}")
+        if system_prompt_override.strip():
+            cfg_copy = dict(target.config or {})
+            cfg_copy["system_prompt"] = system_prompt_override.strip()
+            target = target.model_copy(update={"config": cfg_copy})
 
         all_cases: list[EvalCase] = []
         for ds_id in run.dataset_ids:

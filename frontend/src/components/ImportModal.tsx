@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent } from 'react';
+import { useRef, useState, type ChangeEvent } from 'react';
 import { evalApi } from '../api';
 import { tr } from '../i18n';
 import type { AgentItem, DatasetInfo, LangMode, ToastKind } from '../types';
@@ -35,6 +35,7 @@ export function ImportModal({
   const [aiCount, setAiCount] = useState(4);
   const [aiFocus, setAiFocus] = useState(lang === 'zh' ? '知识召回 + 权限隔离 + 审批防线' : 'RAG + ACL + Approval');
   const [busy, setBusy] = useState(false);
+  const backdropDownRef = useRef(false);
 
   const fillSample = () => {
     setFilename('sample.json');
@@ -133,7 +134,16 @@ export function ImportModal({
   };
 
   return (
-    <div className="modal-wrap" onClick={onClose}>
+    <div
+      className="modal-wrap"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) onClose();
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal-box" onClick={(e) => e.stopPropagation()}>
         <div style={{ padding: '18px 22px', borderBottom: '1px solid var(--border-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <div>

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { evalApi } from '../api';
+import { JudgeTemplatesPanel } from '../components/review/JudgeTemplatesPanel';
+import { PromptPlaygroundPanel } from '../components/review/PromptPlaygroundPanel';
 import type {
   AgentItem,
   AnnotationQueueItem,
@@ -7,11 +9,8 @@ import type {
   AnnotationVerdict,
   DatasetInfo,
   EvalRunInfo,
-  JudgeScoreType,
   JudgeTemplateInfo,
   LangMode,
-  PlaygroundRunResponse,
-  PromptTemplateInfo,
   ToastKind,
 } from '../types';
 
@@ -23,19 +22,12 @@ interface ReviewViewProps {
   datasets: DatasetInfo[];
   onRefreshJudges: () => Promise<void>;
   onRefreshDatasets: () => Promise<void>;
+  onLaunchWithPrompt: (agentId: string, datasetId: string, promptName: string, systemPrompt: string) => void;
   onToast: (msg: string, kind?: ToastKind) => void;
 }
 
 const QUICK_LABELS_ZH = ['答得很准', '胡编乱造', '漏找资料', '回答不完整', '系统判错了'];
 const QUICK_LABELS_EN = ['Accurate', 'Hallucination', 'Missing Context', 'Incomplete', 'Judge Wrong'];
-
-function getJudgeThemeClass(tpl: JudgeTemplateInfo): string {
-  const id = tpl.id.toLowerCase();
-  if (id.includes('safety') || id.includes('compliance')) return 'judge-card-rose';
-  if (tpl.score_type === 'numeric_1_5') return 'judge-card-iris';
-  if (id.includes('faithful') || id.includes('rag')) return 'judge-card-jade';
-  return 'judge-card-indigo';
-}
 
 export function ReviewView({
   lang,
@@ -45,88 +37,21 @@ export function ReviewView({
   datasets,
   onRefreshJudges,
   onRefreshDatasets,
+  onLaunchWithPrompt,
   onToast,
 }: ReviewViewProps) {
   const [tab, setTab] = useState<'queue' | 'judges' | 'playground'>('queue');
-  const [prompts, setPrompts] = useState<PromptTemplateInfo[]>([]);
-  const [pgName, setPgName] = useState('enterprise-rag-system');
-  const [pgLabel, setPgLabel] = useState<'draft' | 'staging' | 'production'>('staging');
-  const [pgSystem, setPgSystem] = useState('你是一个严谨的企业知识库助手，所有回答必须基于授权资料，严禁编造数字或泄露受限信息。');
-  const [pgUser, setPgUser] = useState('2026 Q3 华东区复购率与客单价分别是多少？');
-  const [pgAgentId, setPgAgentId] = useState(agents[0]?.id || 'rag-enterprise');
-  const [pgTemp, setPgTemp] = useState('0');
-  const [pgResult, setPgResult] = useState<PlaygroundRunResponse | null>(null);
-  const [pgRunning, setPgRunning] = useState(false);
-
-  const loadPrompts = useCallback(async () => {
-    try {
-      const res = await evalApi.listPrompts();
-      setPrompts(res.items);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  useEffect(() => {
-    if (tab === 'playground') void loadPrompts();
-  }, [tab, loadPrompts]);
-
-  const handleSavePrompt = async () => {
-    if (!pgName.trim() || !pgSystem.trim()) return;
-    try {
-      const saved = await evalApi.createPrompt({
-        name: pgName.trim(),
-        label: pgLabel,
-        system_prompt: pgSystem.trim(),
-        temperature: Number(pgTemp) || 0,
-      });
-      await loadPrompts();
-      onToast(lang === 'zh' ? `已保存 ${saved.name} v${saved.version}` : `Saved ${saved.name} v${saved.version}`, 'success');
-    } catch (e) {
-      onToast((e as Error).message, 'error');
-    }
-  };
-
-  const handleRunPlayground = async () => {
-    if (!pgUser.trim() || !pgAgentId) return;
-    setPgRunning(true);
-    try {
-      const res = await evalApi.runPlayground({
-        agent_id: pgAgentId,
-        user_prompt: pgUser.trim(),
-        system_prompt: pgSystem.trim(),
-        temperature: Number(pgTemp) || 0,
-      });
-      setPgResult(res);
-    } catch (e) {
-      onToast((e as Error).message, 'error');
-    } finally {
-      setPgRunning(false);
-    }
-  };
   const [statusFilter, setStatusFilter] = useState<'all' | 'unreviewed' | 'reviewed' | 'disagreed'>('all');
   const [scopeCurrentRun, setScopeCurrentRun] = useState<boolean>(Boolean(activeRun));
   const [queueData, setQueueData] = useState<AnnotationQueueResponse | null>(null);
   const [loadingQueue, setLoadingQueue] = useState(false);
   const [selectedId, setSelectedId] = useState<string>('');
   const [showNotePanel, setShowNotePanel] = useState(false);
-  const [expandedPromptId, setExpandedPromptId] = useState<string | null>(null);
 
   // Per-item draft annotation state
   const [drafts, setDrafts] = useState<
     Record<string, { verdict: AnnotationVerdict; labels: string[]; comment: string; targetDatasetId: string }>
   >({});
-
-  // New Judge Template form state
-  const [showJudgeForm, setShowJudgeForm] = useState(false);
-  const [jName, setJName] = useState('');
-  const [jDesc, setJDesc] = useState('');
-  const [jType, setJType] = useState<JudgeScoreType>('binary');
-  const [jThreshold, setJThreshold] = useState('1.0');
-  const [jModel, setJModel] = useState('');
-  const [jPrompt, setJPrompt] = useState(
-    'You are a strict AI evaluator.\n\nUser Prompt:\n{{prompt}}\n\nExpected Criteria:\n{{expected}}\n\nAgent Answer:\n{{answer}}\n\nReturn ONLY JSON: {"passed": true|false, "reason": "short justification"}',
-  );
 
   const customDatasets = datasets.filter((d) => d.origin === 'custom');
 
@@ -238,41 +163,6 @@ export function ReviewView({
           : `Added to dataset "${ds.name}" (${ds.case_count} cases)`,
         'success',
       );
-    } catch (e) {
-      onToast((e as Error).message, 'error');
-    }
-  };
-
-  const handleCreateJudge = async () => {
-    if (!jName.trim() || !jPrompt.trim()) {
-      onToast(lang === 'zh' ? '请填写裁判名称和评分规则' : 'Name and prompt are required', 'error');
-      return;
-    }
-    try {
-      await evalApi.createJudge({
-        name: jName.trim(),
-        description: jDesc.trim(),
-        score_type: jType,
-        pass_threshold: Number(jThreshold) || (jType === 'numeric_1_5' ? 4.0 : 1.0),
-        system_prompt: jPrompt.trim(),
-        model: jModel.trim(),
-      });
-      setJName('');
-      setJDesc('');
-      setJModel('');
-      setShowJudgeForm(false);
-      await onRefreshJudges();
-      onToast(lang === 'zh' ? '自定义 AI 裁判已创建' : 'Judge template created', 'success');
-    } catch (e) {
-      onToast((e as Error).message, 'error');
-    }
-  };
-
-  const handleDeleteJudge = async (tpl: JudgeTemplateInfo) => {
-    try {
-      await evalApi.deleteJudge(tpl.id);
-      await onRefreshJudges();
-      onToast(lang === 'zh' ? `已删除裁判「${tpl.name}」` : `Deleted "${tpl.name}"`, 'info');
     } catch (e) {
       onToast((e as Error).message, 'error');
     }
@@ -684,251 +574,22 @@ export function ReviewView({
       )}
 
       {tab === 'judges' && (
-        <>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
-            <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
-              {lang === 'zh'
-                ? 'AI 裁判可以帮你自动批改复杂回答。点击「发起评测 → 规则 + Judge」即可勾选启用。'
-                : 'AI Judges automatically score complex answers. Select them in Run Modal under Rules + Judge.'}
-            </div>
-            <button type="button" className="btn-primary" onClick={() => setShowJudgeForm((v) => !v)}>
-              {showJudgeForm ? (lang === 'zh' ? '收起新建' : 'Close Form') : lang === 'zh' ? '+ 新建 AI 裁判' : '+ New AI Judge'}
-            </button>
-          </div>
-
-          {showJudgeForm && (
-            <div className="card anim-in" style={{ padding: '20px 24px', marginBottom: 18 }}>
-              <h3 style={{ margin: '0 0 14px', fontSize: 15, fontWeight: 650 }}>
-                {lang === 'zh' ? '新建自定义 AI 裁判' : 'Create Custom AI Judge'}
-              </h3>
-              <div className="grid-2" style={{ gap: 12, marginBottom: 12 }}>
-                <div>
-                  <label className="field-label">{lang === 'zh' ? '裁判名称' : 'Judge Name'}</label>
-                  <input className="input" value={jName} onChange={(e) => setJName(e.target.value)} placeholder="例如：客服语气与准确度检查" />
-                </div>
-                <div>
-                  <label className="field-label">{lang === 'zh' ? '一句话说明用途' : 'Short Description'}</label>
-                  <input className="input" value={jDesc} onChange={(e) => setJDesc(e.target.value)} placeholder="例如：检查回答是否礼貌且没有编造退款政策" />
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 12 }}>
-                <div>
-                  <label className="field-label">{lang === 'zh' ? '打分方式' : 'Scoring Style'}</label>
-                  <select
-                    className="input"
-                    value={jType}
-                    onChange={(e) => {
-                      const next = e.target.value as JudgeScoreType;
-                      setJType(next);
-                      setJThreshold(next === 'numeric_1_5' ? '4.0' : '1.0');
-                    }}
-                  >
-                    <option value="binary">{lang === 'zh' ? '简单判定（通过 / 失败）' : 'Pass / Fail (Binary)'}</option>
-                    <option value="numeric_1_5">{lang === 'zh' ? '打分制（1 ~ 5 分）' : 'Score 1 - 5'}</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="field-label">{lang === 'zh' ? '及格分数线' : 'Pass Threshold'}</label>
-                  <input className="input mono" type="number" step="0.5" value={jThreshold} onChange={(e) => setJThreshold(e.target.value)} />
-                </div>
-                <div>
-                  <label className="field-label">{lang === 'zh' ? '指定模型（可留空）' : 'Model Override (Optional)'}</label>
-                  <input className="input mono" value={jModel} onChange={(e) => setJModel(e.target.value)} placeholder="留空自动用默认模型" />
-                </div>
-              </div>
-              <div style={{ marginBottom: 14 }}>
-                <label className="field-label">
-                  {lang === 'zh' ? '裁判提示词（可用 {{prompt}}、{{answer}}、{{expected}}、{{context}}）' : 'Judge Prompt'}
-                </label>
-                <textarea className="input mono" rows={5} value={jPrompt} onChange={(e) => setJPrompt(e.target.value)} style={{ fontSize: 12 }} />
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn-ghost" onClick={() => setShowJudgeForm(false)}>
-                  {lang === 'zh' ? '取消' : 'Cancel'}
-                </button>
-                <button type="button" className="btn-primary" onClick={() => void handleCreateJudge()}>
-                  {lang === 'zh' ? '保存裁判模板' : 'Save Judge'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          <div className="grid-2">
-            {judges.map((tpl) => {
-              const expanded = expandedPromptId === tpl.id;
-              return (
-                <div key={tpl.id} className={`judge-card ${getJudgeThemeClass(tpl)}`}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span className={`chip ${tpl.is_builtin ? 'chip-indigo' : 'chip-jade'}`}>
-                        {tpl.is_builtin ? (lang === 'zh' ? '官方内置' : 'Built-in') : lang === 'zh' ? '自定义' : 'Custom'}
-                      </span>
-                      <span className="chip mono">
-                        {tpl.score_type === 'numeric_1_5'
-                          ? lang === 'zh'
-                            ? `5 分制 · ≥${tpl.pass_threshold} 分通过`
-                            : `1-5 (≥${tpl.pass_threshold})`
-                          : lang === 'zh'
-                            ? '通过 / 失败'
-                            : 'Pass / Fail'}
-                      </span>
-                    </div>
-                    {!tpl.is_builtin && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ padding: '3px 9px', fontSize: 11.5, color: 'var(--rose)' }}
-                        onClick={() => void handleDeleteJudge(tpl)}
-                      >
-                        {lang === 'zh' ? '删除' : 'Delete'}
-                      </button>
-                    )}
-                  </div>
-
-                  <div>
-                    <h3 style={{ margin: '2px 0 6px', fontSize: 16, fontWeight: 700 }}>{tpl.name}</h3>
-                    <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.6 }}>
-                      {tpl.description || tpl.id}
-                    </p>
-                  </div>
-
-                  <div style={{ paddingTop: 6 }}>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ fontSize: 11.5, padding: '5px 10px' }}
-                      onClick={() => setExpandedPromptId(expanded ? null : tpl.id)}
-                    >
-                      {expanded
-                        ? lang === 'zh'
-                          ? '收起底层提示词 ▴'
-                          : 'Hide Prompt ▴'
-                        : lang === 'zh'
-                          ? '查看底层提示词 ▾'
-                          : 'View Prompt ▾'}
-                    </button>
-                    {expanded && (
-                      <pre
-                        className="mono"
-                        style={{
-                          margin: '10px 0 0',
-                          padding: '10px 12px',
-                          borderRadius: 10,
-                          background: 'var(--bg-card)',
-                          border: '1px solid var(--border-soft)',
-                          fontSize: 11.5,
-                          maxHeight: 150,
-                          overflowY: 'auto',
-                          whiteSpace: 'pre-wrap',
-                          color: 'var(--ink-secondary)',
-                        }}
-                      >
-                        {tpl.system_prompt}
-                      </pre>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </>
+        <JudgeTemplatesPanel
+          lang={lang}
+          judges={judges}
+          onRefreshJudges={onRefreshJudges}
+          onToast={onToast}
+        />
       )}
 
       {tab === 'playground' && (
-        <div className="review-split anim-in">
-          <div className="card" style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ fontSize: 13, fontWeight: 650 }}>{lang === 'zh' ? 'Prompt 版本库' : 'Prompt Versions'}</div>
-            {prompts.length === 0 ? (
-              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                {lang === 'zh' ? '暂无已保存版本，在右侧编辑并点击「保存新版本」。' : 'No prompt versions saved yet.'}
-              </div>
-            ) : (
-              prompts.map((p) => (
-                <div
-                  key={p.id}
-                  style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)', cursor: 'pointer' }}
-                  onClick={() => {
-                    setPgName(p.name);
-                    setPgSystem(p.system_prompt);
-                    setPgTemp(String(p.temperature));
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                    <strong style={{ fontSize: 12.5 }}>{p.name}</strong>
-                    <span className="chip chip-indigo mono" style={{ fontSize: 10.5 }}>
-                      v{p.version} · {p.label}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {p.system_prompt}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="review-focus-panel">
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
-              <div>
-                <label className="field-label">{lang === 'zh' ? 'Prompt 名称' : 'Prompt Name'}</label>
-                <input className="input" value={pgName} onChange={(e) => setPgName(e.target.value)} />
-              </div>
-              <div>
-                <label className="field-label">{lang === 'zh' ? '环境标签' : 'Label'}</label>
-                <select className="input" value={pgLabel} onChange={(e) => setPgLabel(e.target.value as 'draft' | 'staging' | 'production')}>
-                  <option value="draft">draft</option>
-                  <option value="staging">staging</option>
-                  <option value="production">production</option>
-                </select>
-              </div>
-              <div>
-                <label className="field-label">{lang === 'zh' ? '调试目标 Agent' : 'Target Agent'}</label>
-                <select className="input" value={pgAgentId} onChange={(e) => setPgAgentId(e.target.value)}>
-                  {agents.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.short_name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="field-label">Temperature</label>
-                <input className="input mono" type="number" step="0.1" min="0" max="2" value={pgTemp} onChange={(e) => setPgTemp(e.target.value)} />
-              </div>
-            </div>
-
-            <div>
-              <label className="field-label">System Prompt</label>
-              <textarea className="input" rows={4} value={pgSystem} onChange={(e) => setPgSystem(e.target.value)} />
-            </div>
-
-            <div>
-              <label className="field-label">{lang === 'zh' ? '测试输入 (User Prompt)' : 'Test User Prompt'}</label>
-              <textarea className="input" rows={2} value={pgUser} onChange={(e) => setPgUser(e.target.value)} />
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" className="btn-ghost" onClick={() => void handleSavePrompt()}>
-                {lang === 'zh' ? '保存新版本' : 'Save Version'}
-              </button>
-              <button type="button" className="btn-primary" disabled={pgRunning} onClick={() => void handleRunPlayground()}>
-                {pgRunning ? (lang === 'zh' ? '试跑中...' : 'Running...') : lang === 'zh' ? '▶ 立即试跑' : '▶ Run Playground'}
-              </button>
-            </div>
-
-            {pgResult && (
-              <div className="qa-bubble-a">
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 12, color: 'var(--ink-muted)' }}>
-                  <strong style={{ color: 'var(--ink-primary)' }}>{lang === 'zh' ? '试跑输出' : 'Playground Output'}</strong>
-                  <span className="mono">
-                    {(pgResult.latency_ms / 1000).toFixed(2)}s · {pgResult.total_tokens} tok · ${pgResult.estimated_cost_usd.toFixed(4)}
-                  </span>
-                </div>
-                <div style={{ fontSize: 13.5, lineHeight: 1.7, whiteSpace: 'pre-wrap' }}>{pgResult.answer || pgResult.error || '—'}</div>
-              </div>
-            )}
-          </div>
-        </div>
+        <PromptPlaygroundPanel
+          lang={lang}
+          agents={agents}
+          datasets={datasets}
+          onLaunchWithPrompt={onLaunchWithPrompt}
+          onToast={onToast}
+        />
       )}
     </>
   );

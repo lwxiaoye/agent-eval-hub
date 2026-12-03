@@ -748,3 +748,84 @@ def test_m4_matrix_otlp_threads_projects_and_rbac(tmp_path: Path):
         t777 = next(t for t in threads if t["session_id"] == "thread-777")
         assert t777["trace_count"] == 2
         assert t777["total_duration_ms"] == 400.0
+
+
+def test_otlp_analytics_prompt_to_run_and_429_retry(tmp_path: Path):
+    import asyncio
+    import httpx
+    from eval_hub.adapters import _post_with_retry
+
+    # 1. Verify 429 exponential-backoff retry succeeds on 2nd attempt
+    calls = {"count": 0}
+
+    class _FakeClient:
+        async def post(self, url, headers=None, json=None):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "0.01"}, request=httpx.Request("POST", url))
+            return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
+
+    resp = asyncio.run(
+        _post_with_retry(_FakeClient(), "http://mock/v1/chat", headers={}, json_body={}, max_retries=2, base_delay=0.01)
+    )
+    assert resp.status_code == 200
+    assert calls["count"] == 2
+
+    with _make_client(tmp_path) as client:
+        # 2. Prompt-to-Run with system_prompt_override
+        run = client.post(
+            "/api/runs?sync=true",
+            json={
+                "agent_id": "rag-enterprise",
+                "dataset_ids": ["sys-rag-core"],
+                "repeat_k": 1,
+                "label": "Prompt: strict-rag-v2",
+                "system_prompt_override": "Always cite exact policy numbers and refuse unauthorized access.",
+            },
+        )
+        assert run.status_code == 200
+        rdata = run.json()
+        assert rdata["status"] == "completed"
+        assert rdata["label"] == "Prompt: strict-rag-v2"
+
+        # 3. OTLP Production Analytics (total traces, error rate, avg latency, daily series)
+        for idx, status_code in enumerate(("OK", "ERROR"), start=1):
+            client.post(
+                "/api/otel/v1/traces",
+                json={
+                    "resourceSpans": [
+                        {
+                            "resource": {"attributes": {"service.name": "analytics-svc"}},
+                            "scopeSpans": [
+                                {
+                                    "spans": [
+                                        {
+                                            "traceId": f"an-tr-{idx}",
+                                            "spanId": f"an-sp-{idx}",
+                                            "name": "agent.run",
+                                            "startTimeMs": 0,
+                                            "durationMs": 500 if status_code == "OK" else 1500,
+                                            "status": {"code": status_code},
+                                            "attributes": {
+                                                "gen_ai.request.model": "gpt-4o",
+                                                "gen_ai.usage.input_tokens": 100,
+                                                "gen_ai.usage.output_tokens": 50,
+                                            },
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        an = client.get("/api/otel/analytics?days=7")
+        assert an.status_code == 200
+        an_data = an.json()
+        assert an_data["days"] == 7
+        assert an_data["total_traces"] == 2
+        assert an_data["error_count"] == 1
+        assert an_data["error_rate"] == 50.0
+        assert an_data["avg_latency_ms"] == 1000.0
+        assert an_data["total_cost_usd"] > 0
+        assert len(an_data["daily_series"]) >= 1

@@ -4,6 +4,7 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import random
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,8 @@ from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+
+logger = logging.getLogger("eval_hub")
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -104,9 +107,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
-                await client.post(url, json=payload)
-        except Exception:
-            pass
+                resp = await client.post(url, json=payload)
+                if resp.status_code >= 400:
+                    logger.warning("Webhook delivery failed (%s) to %s: %s", resp.status_code, url, resp.text[:160])
+        except Exception as exc:
+            logger.warning("Webhook delivery exception to %s: %s", url, exc)
 
     async def _execute_schedule(schedule_id: str) -> dict[str, Any] | None:
         sched = repo.get_schedule(schedule_id)
@@ -147,8 +152,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     task.add_done_callback(bg_tasks.discard)
             except asyncio.CancelledError:
                 break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.exception("Scheduler loop error: %s", exc)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -456,10 +461,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             label=payload.label,
         )
         if sync:
-            completed = await runner.execute_run(run.id, concurrency=payload.concurrency)
+            completed = await runner.execute_run(
+                run.id,
+                concurrency=payload.concurrency,
+                system_prompt_override=payload.system_prompt_override,
+            )
             return completed.model_dump(mode="json")
 
-        task = asyncio.create_task(runner.execute_run(run.id, concurrency=payload.concurrency))
+        task = asyncio.create_task(
+            runner.execute_run(
+                run.id,
+                concurrency=payload.concurrency,
+                system_prompt_override=payload.system_prompt_override,
+            )
+        )
         bg_tasks.add(task)
         task.add_done_callback(bg_tasks.discard)
         return run.model_dump(mode="json")
@@ -816,6 +831,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/otel/threads", dependencies=[Depends(require_viewer)])
     async def list_otlp_threads(limit: int = Query(default=50, ge=1, le=200)):
         return {"items": repo.list_otlp_threads(limit=limit)}
+
+    @app.get("/api/otel/analytics", dependencies=[Depends(require_viewer)])
+    async def get_otlp_analytics(days: int = Query(default=7, ge=1, le=30)):
+        return repo.get_otlp_analytics(days=days)
 
     # ------------------------- Online Eval Rules -------------------------
     @app.get("/api/online-rules", dependencies=[Depends(require_admin)])

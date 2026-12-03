@@ -230,6 +230,7 @@ class EvalRunCreate(BaseModel):
     concurrency: int = Field(default=4, ge=1, le=16)
     baseline_run_id: str | None = None
     label: str = ""
+    system_prompt_override: str = ""
 
 
 class EvalRunInfo(BaseModel):

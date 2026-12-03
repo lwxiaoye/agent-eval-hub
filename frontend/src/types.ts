@@ -445,3 +445,29 @@ export interface ProjectInfo {
   description: string;
   created_at: string;
 }
+
+export interface DatasetSnapshotSummary {
+  id: string;
+  dataset_id: string;
+  version: string;
+  case_count: number;
+  created_at: string;
+}
+
+export interface OtlpAnalyticsResponse {
+  days: number;
+  total_traces: number;
+  error_count: number;
+  error_rate: number;
+  avg_latency_ms: number;
+  total_cost_usd: number;
+  online_eval_count: number;
+  online_pass_rate?: number | null;
+  daily_series: Array<{
+    date: string;
+    traces: number;
+    errors: number;
+    cost_usd: number;
+    avg_latency_ms: number;
+  }>;
+}

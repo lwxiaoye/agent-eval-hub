@@ -1,7 +1,15 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { evalApi } from '../api';
 import type { AgentItem, AuthType, DatasetInfo, LangMode, ProtocolType, ToastKind } from '../types';
 import { CheckSvg } from './Icons';
+
+const ENDPOINT_PLACEHOLDERS: Record<ProtocolType, string> = {
+  http_generic: 'https://your-agent.example.com/v1/chat',
+  openai_compat: 'https://api.openai.com/v1/chat/completions（或只填 .../v1）',
+  mcp_server: 'https://your-mcp.example.com/mcp',
+  demo_mock: 'demo://local-simulator',
+  python_plugin: '',
+};
 
 interface AgentModalProps {
   lang: LangMode;
@@ -24,17 +32,21 @@ export function AgentModal({
   onDeleted,
   onToast,
 }: AgentModalProps) {
-  const cfg = (agent?.config || {}) as Record<string, string>;
+  const cfg = (agent?.config || {}) as Record<string, unknown>;
   const [agentId, setAgentId] = useState<string | null>(agent?.id ?? null);
   const [name, setName] = useState(agent?.name ?? '');
   const [description, setDescription] = useState(agent?.description ?? '');
   const [protocol, setProtocol] = useState<ProtocolType>(agent?.protocol ?? 'http_generic');
-  const [endpoint, setEndpoint] = useState(agent?.endpoint ?? 'http://localhost:8000/v1/chat');
+  const [endpoint, setEndpoint] = useState(agent?.endpoint ?? '');
+  const [modelName, setModelName] = useState(String(cfg.model || ''));
+  const [promptField, setPromptField] = useState(String(cfg.prompt_field || 'message'));
+  const [sseMode, setSseMode] = useState(Boolean(cfg.sse));
+  const [toolName, setToolName] = useState(String(cfg.tool_name || 'ask_agent'));
   const [authType, setAuthType] = useState<AuthType>(agent?.auth_type ?? 'bearer');
-  const [authHeader, setAuthHeader] = useState(cfg.auth_header || 'X-API-Key');
+  const [authHeader, setAuthHeader] = useState(String(cfg.auth_header || 'X-API-Key'));
   const [apiKey, setApiKey] = useState('');
-  const [loginUrl, setLoginUrl] = useState(cfg.login_url || '');
-  const [loginUsername, setLoginUsername] = useState(cfg.login_username || '');
+  const [loginUrl, setLoginUrl] = useState(String(cfg.login_url || ''));
+  const [loginUsername, setLoginUsername] = useState(String(cfg.login_username || ''));
   const [loginPassword, setLoginPassword] = useState('');
   const [authConfigured, setAuthConfigured] = useState(Boolean(agent?.auth_configured));
   const [authMasked, setAuthMasked] = useState(agent?.auth_masked ?? '');
@@ -45,6 +57,17 @@ export function AgentModal({
     initialError ? { ok: false, detail: initialError } : null,
   );
   const [saving, setSaving] = useState(false);
+  const backdropDownRef = useRef(false);
+
+  const switchProtocol = (next: ProtocolType) => {
+    setProtocol(next);
+    if (next === 'demo_mock') {
+      if (!endpoint.trim()) setEndpoint('demo://local-simulator');
+      setAuthType('none');
+    } else if (endpoint.trim() === 'demo://local-simulator') {
+      setEndpoint('');
+    }
+  };
 
   const toggleDataset = (id: string) => {
     setDatasetIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -52,6 +75,16 @@ export function AgentModal({
 
   const buildConfig = () => {
     const out: Record<string, unknown> = { auth_type: authType };
+    if (protocol === 'openai_compat' && modelName.trim()) {
+      out.model = modelName.trim();
+    } else if (protocol === 'http_generic') {
+      if (promptField.trim() && promptField.trim() !== 'message') {
+        out.prompt_field = promptField.trim();
+      }
+      out.sse = sseMode;
+    } else if (protocol === 'mcp_server' && toolName.trim()) {
+      out.tool_name = toolName.trim();
+    }
     if (authType === 'bearer') {
       out.api_key = apiKey;
     } else if (authType === 'custom_header') {
@@ -159,7 +192,16 @@ export function AgentModal({
   ];
 
   return (
-    <div className="modal-wrap" onClick={onClose}>
+    <div
+      className="modal-wrap"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) onClose();
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal-box" style={{ width: 'min(720px, 95vw)' }} onClick={(e) => e.stopPropagation()}>
         <div style={{ padding: '18px 22px', borderBottom: '1px solid var(--border-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <div style={{ minWidth: 0 }}>
@@ -226,13 +268,74 @@ export function AgentModal({
                   type="button"
                   className={`seg-btn ${protocol === code ? 'is-active' : ''}`}
                   style={{ minWidth: 0, padding: '5px 4px', fontSize: 12 }}
-                  onClick={() => setProtocol(code)}
+                  onClick={() => switchProtocol(code)}
                 >
                   {lbl}
                 </button>
               ))}
             </div>
-            <input className="input mono" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} placeholder="http://localhost:8000/v1/chat" />
+            <input
+              className="input mono"
+              value={endpoint}
+              onChange={(e) => setEndpoint(e.target.value)}
+              placeholder={ENDPOINT_PLACEHOLDERS[protocol]}
+            />
+            <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 6, lineHeight: 1.5 }}>
+              {protocol === 'http_generic' && (lang === 'zh'
+                ? '直接填写线上 HTTPS/HTTP 对话接口（自动跟随重定向、支持嵌套 JSON 与 SSE 自动识别）。若测本机 Docker 宿主机服务，请用 host.docker.internal。'
+                : 'Enter any online HTTPS/HTTP chat API (auto-follows redirects, parses nested JSON & SSE). Use host.docker.internal for local Docker host services.')}
+              {protocol === 'openai_compat' && (lang === 'zh'
+                ? '填写完整 /v1/chat/completions 或只填 Base URL（如 https://api.deepseek.com/v1，后端会自动补全路径），并填写下方模型名与 API Key。'
+                : 'Enter full /v1/chat/completions or Base URL ending in /v1 (auto-completed), plus model name and API Key.')}
+              {protocol === 'mcp_server' && (lang === 'zh'
+                ? '填写线上 MCP Server HTTP 地址（支持下方鉴权头自动透传），默认调用 tools/call 的 ask_agent。'
+                : 'Enter online MCP Server HTTP endpoint (auth headers forwarded automatically).')}
+              {protocol === 'demo_mock' && (lang === 'zh'
+                ? '内置零依赖本地模拟器，无需真实外部接口即可体验完整评测流程。'
+                : 'Built-in zero-dependency local simulator for quick dry runs.')}
+            </div>
+
+            {protocol === 'openai_compat' && (
+              <div style={{ marginTop: 10 }}>
+                <label className="field-label">{lang === 'zh' ? '模型名称 (model)' : 'Model Name'}</label>
+                <input
+                  className="input mono"
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                  placeholder="例如：gpt-4o-mini / deepseek-chat / qwen-plus"
+                />
+              </div>
+            )}
+
+            {protocol === 'http_generic' && (
+              <div className="grid-2" style={{ gap: 10, marginTop: 10, alignItems: 'end' }}>
+                <div>
+                  <label className="field-label">{lang === 'zh' ? '请求输入字段名（可选，默认 message）' : 'Prompt Field (default: message)'}</label>
+                  <input
+                    className="input mono"
+                    value={promptField}
+                    onChange={(e) => setPromptField(e.target.value)}
+                    placeholder="message"
+                  />
+                </div>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, padding: '10px 12px', borderRadius: 14, background: 'var(--bg-subtle)', cursor: 'pointer', fontSize: 12.5 }}>
+                  <input type="checkbox" checked={sseMode} onChange={(e) => setSseMode(e.target.checked)} />
+                  <span>{lang === 'zh' ? 'SSE 流式响应模式' : 'SSE Streaming Mode'}</span>
+                </label>
+              </div>
+            )}
+
+            {protocol === 'mcp_server' && (
+              <div style={{ marginTop: 10 }}>
+                <label className="field-label">{lang === 'zh' ? 'MCP 工具名 (tool_name)' : 'MCP Tool Name'}</label>
+                <input
+                  className="input mono"
+                  value={toolName}
+                  onChange={(e) => setToolName(e.target.value)}
+                  placeholder="ask_agent"
+                />
+              </div>
+            )}
           </div>
 
           <div style={{ padding: '14px 16px', borderRadius: 13, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)', display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -339,15 +442,13 @@ export function AgentModal({
         <div style={{ padding: '14px 22px', borderTop: '1px solid var(--border-soft)', background: 'var(--bg-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {agentId && (
-              <>
-                <button type="button" className="btn-ghost" style={{ color: 'var(--rose)', borderColor: 'var(--rose-soft)' }} onClick={handleDelete}>
-                  {lang === 'zh' ? '删除' : 'Delete'}
-                </button>
-                <button type="button" className="btn-ghost" disabled={saving} onClick={handleSaveAndVerify}>
-                  {lang === 'zh' ? '保存并检测连通' : 'Save & Verify Auth'}
-                </button>
-              </>
+              <button type="button" className="btn-ghost" style={{ color: 'var(--rose)', borderColor: 'var(--rose-soft)' }} onClick={handleDelete}>
+                {lang === 'zh' ? '删除' : 'Delete'}
+              </button>
             )}
+            <button type="button" className="btn-ghost" disabled={saving} onClick={handleSaveAndVerify}>
+              {lang === 'zh' ? '保存并检测连通' : 'Save & Verify Auth'}
+            </button>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button type="button" className="btn-ghost" onClick={onClose}>

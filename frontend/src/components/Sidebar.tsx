@@ -1,17 +1,21 @@
 import { useEffect, useState } from 'react';
 import { PROTO_LABELS, tr } from '../i18n';
-import type { AgentItem, LangMode, ViewKey } from '../types';
-import { AgentsIcon, BrandMark, CompareIcon, DatasetsIcon, OverviewIcon, TracesIcon } from './Icons';
+import type { AgentItem, LangMode, ProjectInfo, ViewKey } from '../types';
+import { AgentsIcon, BrandMark, CompareIcon, DatasetsIcon, OverviewIcon, ReviewIcon, TracesIcon } from './Icons';
 
 interface SidebarProps {
   lang: LangMode;
   view: ViewKey;
+  projects: ProjectInfo[];
+  activeProjectId: string;
   agents: AgentItem[];
   activeAgent: AgentItem | null;
   datasetCount: number;
   failCount: number;
   dbDialect: string;
   mobileOpen: boolean;
+  onSelectProject: (id: string) => void;
+  onCreateProject: (name: string) => Promise<void>;
   onSelectAgent: (id: string) => void;
   onSelectView: (v: ViewKey) => void;
   onConnectNew: () => void;
@@ -20,17 +24,23 @@ interface SidebarProps {
 export function Sidebar({
   lang,
   view,
+  projects,
+  activeProjectId,
   agents,
   activeAgent,
   datasetCount,
   failCount,
   dbDialect,
   mobileOpen,
+  onSelectProject,
+  onCreateProject,
   onSelectAgent,
   onSelectView,
   onConnectNew,
 }: SidebarProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [addingProj, setAddingProj] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
 
   useEffect(() => {
     const close = () => setPopoverOpen(false);
@@ -48,6 +58,75 @@ export function Sidebar({
           <div className="brand-title">{tr(lang, 'brandTitle')}</div>
           <div className="brand-sub mono">{tr(lang, 'brandSub')}</div>
         </div>
+      </div>
+
+      {/* Lightweight Multi-Project Space Switcher */}
+      <div style={{ padding: '0 14px 10px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+          <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink-muted)', letterSpacing: '0.05em', textTransform: 'uppercase' }}>
+            {lang === 'zh' ? '项目空间' : 'Workspace'}
+          </span>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ padding: '1px 6px', fontSize: 11, height: 20, lineHeight: '16px' }}
+            title={lang === 'zh' ? '新建项目空间' : 'New project workspace'}
+            onClick={() => setAddingProj((v) => !v)}
+          >
+            {addingProj ? '×' : '+'}
+          </button>
+        </div>
+        {addingProj ? (
+          <div style={{ display: 'flex', gap: 4 }}>
+            <input
+              className="input"
+              style={{ height: 28, fontSize: 12, padding: '2px 8px' }}
+              placeholder={lang === 'zh' ? '项目名，如 客服组' : 'Project name'}
+              value={newProjName}
+              onChange={(e) => setNewProjName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && newProjName.trim()) {
+                  void onCreateProject(newProjName.trim()).then(() => {
+                    setNewProjName('');
+                    setAddingProj(false);
+                  });
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ height: 28, padding: '0 9px', fontSize: 11.5 }}
+              onClick={() => {
+                if (!newProjName.trim()) return;
+                void onCreateProject(newProjName.trim()).then(() => {
+                  setNewProjName('');
+                  setAddingProj(false);
+                });
+              }}
+            >
+              {lang === 'zh' ? '建' : 'Add'}
+            </button>
+          </div>
+        ) : (
+          <select
+            className="input"
+            aria-label="Project Workspace"
+            style={{ height: 30, fontSize: 12, padding: '2px 8px', background: 'var(--bg-subtle)' }}
+            value={activeProjectId}
+            onChange={(e) => onSelectProject(e.target.value)}
+          >
+            {projects.length === 0 ? (
+              <option value="default">{lang === 'zh' ? '默认工作区' : 'Default Workspace'}</option>
+            ) : (
+              projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))
+            )}
+          </select>
+        )}
       </div>
 
       <div className="agent-picker-wrap">
@@ -178,10 +257,7 @@ export function Sidebar({
           </span>
         </button>
         <button type="button" className={`nav-btn ico-hit ${view === 'review' ? 'is-active' : ''}`} onClick={() => onSelectView('review')}>
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.6" stroke="currentColor" strokeWidth="1.4" />
-            <path d="M5.2 8.2L7.2 10.2L11 6.2" stroke="var(--slate-indigo)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
+          <ReviewIcon />
           <span>{tr(lang, 'navReview')}</span>
         </button>
         <button type="button" className={`nav-btn ico-hit ${view === 'targets' ? 'is-active' : ''}`} onClick={() => onSelectView('targets')}>
