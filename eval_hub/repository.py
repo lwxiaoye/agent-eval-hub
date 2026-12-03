@@ -24,6 +24,7 @@ from .db import (
     IngestedTraceRow,
     JudgeTemplateRow,
     OnlineEvalRuleRow,
+    PromptTemplateRow,
 )
 from .pricing import estimate_cost_usd
 from .schemas import (
@@ -53,6 +54,8 @@ from .schemas import (
     OnlineEvalRuleInfo,
     OnlineEvalRuleUpdate,
     PromoteToDatasetRequest,
+    PromptTemplateCreate,
+    PromptTemplateInfo,
     RunDiffItem,
     RunDiffResponse,
     RunStatusResponse,
@@ -1701,6 +1704,68 @@ class EvalRepository:
             last_status=r.last_status,
             created_at=r.created_at,
         )
+
+    # ------------------------- Prompt Version Registry -------------------------
+    def list_prompts(self, *, name: str | None = None) -> list[PromptTemplateInfo]:
+        with self.db.session() as s:
+            stmt = select(PromptTemplateRow).order_by(PromptTemplateRow.name.asc(), PromptTemplateRow.version.desc())
+            if name:
+                stmt = stmt.where(PromptTemplateRow.name == name)
+            rows = s.scalars(stmt).all()
+            return [
+                PromptTemplateInfo(
+                    id=r.id,
+                    name=r.name,
+                    version=int(r.version),
+                    label=r.label,
+                    system_prompt=r.system_prompt,
+                    model=r.model,
+                    temperature=float(r.temperature),
+                    description=r.description,
+                    created_at=r.created_at,
+                )
+                for r in rows
+            ]
+
+    def create_prompt(self, payload: PromptTemplateCreate) -> PromptTemplateInfo:
+        clean_name = payload.name.strip()
+        with self.db.session() as s:
+            max_ver = s.scalar(select(func.max(PromptTemplateRow.version)).where(PromptTemplateRow.name == clean_name)) or 0
+            next_ver = int(max_ver) + 1
+            row = PromptTemplateRow(
+                id=_short_id("prm"),
+                name=clean_name,
+                version=next_ver,
+                label=payload.label,
+                system_prompt=payload.system_prompt.strip(),
+                model=payload.model.strip(),
+                temperature=float(payload.temperature),
+                description=payload.description.strip(),
+                created_at=_utc_now(),
+            )
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            return PromptTemplateInfo(
+                id=row.id,
+                name=row.name,
+                version=int(row.version),
+                label=row.label,
+                system_prompt=row.system_prompt,
+                model=row.model,
+                temperature=float(row.temperature),
+                description=row.description,
+                created_at=row.created_at,
+            )
+
+    def delete_prompt(self, prompt_id: str) -> bool:
+        with self.db.session() as s:
+            row = s.get(PromptTemplateRow, prompt_id)
+            if row is None:
+                return False
+            s.delete(row)
+            s.commit()
+            return True
 
     # ------------------------- Row Mappers -------------------------
     def _to_agent(self, r: AgentTargetRow) -> AgentTarget:

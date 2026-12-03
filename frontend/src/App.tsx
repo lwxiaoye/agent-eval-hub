@@ -397,6 +397,7 @@ export default function App() {
           {view === 'review' && (
             <ReviewView
               lang={lang}
+              agents={agents}
               activeRun={activeRun}
               judges={judges}
               datasets={datasets}

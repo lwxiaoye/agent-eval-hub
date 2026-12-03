@@ -37,6 +37,35 @@ def _render_markdown(run) -> str:
     return "\n".join(lines)
 
 
+def _render_pr_comment(run, diff=None) -> str:
+    s = run.summary
+    gate_badge = "PASS" if s.hard_gates_all_pass else "BLOCKED"
+    lines = [
+        f"### Agent Eval Gate: **{gate_badge}** (`{run.id}`)",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| Target Agent | `{run.agent_id}` |",
+        f"| Pass Rate | **{s.pass_rate:.1f}%** ({s.passed_cases}/{s.total_cases}) |",
+        f"| Hard Gates | **{s.hard_gates_passed}/{s.hard_gates_total}** |",
+        f"| Latency (Avg / P95) | `{s.avg_latency_ms:.0f}ms` / `{s.p95_latency_ms:.0f}ms` |",
+        f"| Est. Cost | `${s.total_cost_usd:.4f}` |",
+    ]
+    if diff is not None:
+        lines.extend(
+            [
+                f"| Pass Rate Delta | `{diff.pass_rate_delta:+.1f}%` (Fixed: {diff.fixed_count}, Regressed: {diff.regression_count}) |",
+                f"| Cost Delta | `${diff.total_cost_delta_usd:+.4f}` |",
+            ]
+        )
+    failed = [r for r in run.results if not r.passed]
+    if failed:
+        lines.extend(["", "#### Failed Cases", ""])
+        for r in failed[:10]:
+            lines.append(f"- **`{r.case_id}` {r.case_title}**: {r.diagnosis}")
+    return "\n".join(lines)
+
+
 async def _run_async(args: argparse.Namespace) -> int:
     cfg = Settings.from_env()
     db_url = args.database_url or cfg.database_url
@@ -54,11 +83,15 @@ async def _run_async(args: argparse.Namespace) -> int:
         dataset_ids=suites,
         repeat_k=args.repeat_k,
         grader_mode=args.grader,
+        baseline_run_id=args.baseline_run_id or None,
         label=args.label or "",
     )
     completed = await runner.execute_run(run.id, concurrency=args.concurrency)
+    diff = repo.compute_diff(completed.baseline_run_id, completed.id) if completed.baseline_run_id else None
 
-    if args.format == "json":
+    if args.pr_comment:
+        print(_render_pr_comment(completed, diff))
+    elif args.format == "json":
         print(json.dumps(completed.model_dump(mode="json"), ensure_ascii=False, indent=2))
     else:
         print(_render_markdown(completed))
@@ -75,6 +108,8 @@ def main() -> None:
     parser.add_argument("--grader", choices=["rules", "hybrid"], default="rules")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     parser.add_argument("--database-url", default="", help="Override DATABASE_URL")
+    parser.add_argument("--baseline-run-id", default="", help="Optional baseline run ID for regression diff")
+    parser.add_argument("--pr-comment", action="store_true", help="Output concise GitHub/GitLab PR comment Markdown")
     parser.add_argument("--label", default="", help="Optional run label")
     args = parser.parse_args()
     code = asyncio.run(_run_async(args))

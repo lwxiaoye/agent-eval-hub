@@ -386,3 +386,25 @@ export interface PairwiseCompareResponse {
   b_win_rate: number;
   items: PairwiseItem[];
 }
+
+export interface PromptTemplateInfo {
+  id: string;
+  name: string;
+  version: number;
+  label: string;
+  system_prompt: string;
+  model: string;
+  temperature: number;
+  description: string;
+  created_at: string;
+}
+
+export interface PlaygroundRunResponse {
+  agent_id: string;
+  answer: string;
+  latency_ms: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  spans: SpanRecord[];
+  error?: string | null;
+}

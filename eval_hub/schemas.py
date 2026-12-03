@@ -518,3 +518,42 @@ class PairwiseCompareResponse(BaseModel):
     ties: int
     b_win_rate: float
     items: list[PairwiseItem]
+
+
+class PromptTemplateCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    label: Literal["draft", "staging", "production"] = "staging"
+    system_prompt: str = Field(..., min_length=1)
+    model: str = ""
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    description: str = ""
+
+
+class PromptTemplateInfo(BaseModel):
+    id: str
+    name: str
+    version: int = 1
+    label: str = "staging"
+    system_prompt: str
+    model: str = ""
+    temperature: float = 0.0
+    description: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class PlaygroundRunRequest(BaseModel):
+    agent_id: str
+    user_prompt: str = Field(..., min_length=1)
+    system_prompt: str = ""
+    model: str = ""
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+
+
+class PlaygroundRunResponse(BaseModel):
+    agent_id: str
+    answer: str
+    latency_ms: float
+    total_tokens: int
+    estimated_cost_usd: float
+    spans: list[SpanRecord] = Field(default_factory=list)
+    error: str | None = None

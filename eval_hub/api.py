@@ -22,7 +22,7 @@ from .config import Settings
 from .crypto import SecretCipher
 from .db import Database
 from .eval_agent import EvalAgentService
-from .pricing import DEFAULT_MODEL_PRICING
+from .pricing import DEFAULT_MODEL_PRICING, estimate_cost_usd
 from .repository import EvalRepository
 from .runner import EvalRunner
 from .schemas import (
@@ -43,7 +43,10 @@ from .schemas import (
     OnlineEvalRuleUpdate,
     PairwiseCompareResponse,
     PairwiseItem,
+    PlaygroundRunRequest,
+    PlaygroundRunResponse,
     PromoteToDatasetRequest,
+    PromptTemplateCreate,
     TargetOutput,
 )
 from .scorers import BinaryLLMJudge
@@ -817,6 +820,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if res is None:
             raise HTTPException(status_code=404, detail="Schedule not found")
         return res
+
+    # ------------------------- Prompt Registry & Playground -------------------------
+    @app.get("/api/prompts", dependencies=[Depends(require_admin)])
+    async def list_prompts(name: str | None = Query(default=None)):
+        return {"items": [p.model_dump(mode="json") for p in repo.list_prompts(name=name)]}
+
+    @app.post("/api/prompts", dependencies=[Depends(require_admin)])
+    async def create_prompt(payload: PromptTemplateCreate):
+        return repo.create_prompt(payload).model_dump(mode="json")
+
+    @app.delete("/api/prompts/{prompt_id}", dependencies=[Depends(require_admin)])
+    async def delete_prompt(prompt_id: str):
+        if not repo.delete_prompt(prompt_id):
+            raise HTTPException(status_code=404, detail="Prompt not found")
+        return {"deleted": True, "id": prompt_id}
+
+    @app.post("/api/playground/run", dependencies=[Depends(require_admin)])
+    async def run_playground(payload: PlaygroundRunRequest):
+        target = repo.get_agent(payload.agent_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        override_cfg = dict(target.config or {})
+        if payload.system_prompt.strip():
+            override_cfg["system_prompt"] = payload.system_prompt.strip()
+        if payload.model.strip():
+            override_cfg["model"] = payload.model.strip()
+        override_cfg["temperature"] = payload.temperature
+        patched_target = target.model_copy(update={"config": override_cfg})
+        adapter = registry.resolve(patched_target)
+        out = await adapter.invoke(
+            patched_target,
+            EvalCase(id="playground", dataset_id="playground", prompt=payload.user_prompt),
+        )
+        cost = (
+            out.estimated_cost_usd
+            if out.estimated_cost_usd > 0
+            else estimate_cost_usd(
+                model=str(override_cfg.get("model") or ""),
+                prompt_tokens=out.prompt_tokens,
+                completion_tokens=out.completion_tokens,
+                total_tokens=out.total_tokens,
+                custom_pricing=override_cfg.get("pricing"),
+            )
+        )
+        return PlaygroundRunResponse(
+            agent_id=target.id,
+            answer=out.answer,
+            latency_ms=out.latency_ms,
+            total_tokens=out.total_tokens,
+            estimated_cost_usd=cost,
+            spans=out.spans,
+            error=out.error,
+        ).model_dump(mode="json")
 
     # ------------------------- Eval Agent -------------------------
     @app.post("/api/eval-agent/generate-cases", dependencies=[Depends(require_admin)])

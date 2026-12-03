@@ -14,6 +14,8 @@ import type {
   JudgeTemplateInfo,
   OnlineEvalRuleInfo,
   PairwiseCompareResponse,
+  PlaygroundRunResponse,
+  PromptTemplateInfo,
   ProtocolType,
   RunDiffResponse,
   RunStatusResponse,
@@ -187,4 +189,11 @@ export const evalApi = {
     request<EvalScheduleInfo>(`/api/schedules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteSchedule: (id: string) => request<{ deleted: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
   triggerSchedule: (id: string) => request<EvalRunInfo>(`/api/schedules/${id}/trigger`, { method: 'POST' }),
+
+  listPrompts: () => request<{ items: PromptTemplateInfo[] }>('/api/prompts'),
+  createPrompt: (payload: { name: string; label?: 'draft' | 'staging' | 'production'; system_prompt: string; model?: string; temperature?: number; description?: string }) =>
+    request<PromptTemplateInfo>('/api/prompts', { method: 'POST', body: JSON.stringify(payload) }),
+  deletePrompt: (id: string) => request<{ deleted: boolean }>(`/api/prompts/${id}`, { method: 'DELETE' }),
+  runPlayground: (payload: { agent_id: string; user_prompt: string; system_prompt?: string; model?: string; temperature?: number }) =>
+    request<PlaygroundRunResponse>('/api/playground/run', { method: 'POST', body: JSON.stringify(payload) }),
 };

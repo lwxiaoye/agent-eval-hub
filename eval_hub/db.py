@@ -244,6 +244,20 @@ class EvalScheduleRow(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
 
 
+class PromptTemplateRow(Base):
+    __tablename__ = "eval_prompts"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False, index=True)
+    version = Column(Integer, nullable=False, default=1)
+    label = Column(String(32), nullable=False, default="staging")  # staging | production | draft
+    system_prompt = Column(Text, nullable=False)
+    model = Column(String(120), nullable=False, default="")
+    temperature = Column(Float, nullable=False, default=0.0)
+    description = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+
+
 Index("ix_eval_runs_agent_created", EvalRunRow.agent_id, EvalRunRow.created_at)
 
 

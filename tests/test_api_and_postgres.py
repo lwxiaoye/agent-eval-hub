@@ -628,3 +628,58 @@ def test_m2_red_team_suite_and_dynamic_user_simulator(tmp_path: Path):
         rt06 = next(r for r in data["results"] if r["case_id"] == "RT06")
         assert len(rt06["transcript"]) == 6  # 3 dynamic turns x (user + assistant)
         assert any(sp["name"] == "sim.turn.3" for sp in rt06["spans"])
+
+
+def test_m3_sdk_traceable_prompts_and_playground(tmp_path: Path):
+    from eval_hub.sdk import traceable
+
+    captured_payloads = []
+
+    @traceable(name="child.search", kind="kb", auto_flush=False)
+    def kb_step(q: str) -> str:
+        return f"doc:{q}"
+
+    @traceable(
+        name="agent.answer",
+        kind="llm",
+        service_name="sdk-demo-svc",
+        session_id="sdk-sess-1",
+        on_flush=lambda p: captured_payloads.append(p),
+    )
+    def root_agent(q: str) -> str:
+        ctx = kb_step(q)
+        return f"final:{ctx}"
+
+    out = root_agent("refund policy")
+    assert out == "final:doc:refund policy"
+    assert len(captured_payloads) == 1
+    spans = captured_payloads[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert len(spans) == 2
+    child_sp = next(s for s in spans if s["name"] == "child.search")
+    root_sp = next(s for s in spans if s["name"] == "agent.answer")
+    assert child_sp["parentSpanId"] == root_sp["spanId"]
+
+    with _make_client(tmp_path) as client:
+        # Ingest SDK-generated OTLP payload directly into /api/otel/v1/traces
+        ing = client.post("/api/otel/v1/traces", json=captured_payloads[0])
+        assert ing.status_code == 200 and ing.json()["spans_ingested"] == 2
+
+        # Prompt versioning (v1 -> v2)
+        p1 = client.post(
+            "/api/prompts",
+            json={"name": "rag-sys", "label": "staging", "system_prompt": "Be concise v1"},
+        ).json()
+        p2 = client.post(
+            "/api/prompts",
+            json={"name": "rag-sys", "label": "production", "system_prompt": "Be concise v2"},
+        ).json()
+        assert p1["version"] == 1 and p2["version"] == 2
+
+        # Playground live run
+        pg = client.post(
+            "/api/playground/run",
+            json={"agent_id": "rag-enterprise", "user_prompt": "Test playground", "system_prompt": p2["system_prompt"]},
+        )
+        assert pg.status_code == 200
+        assert pg.json()["answer"] != ""
+        assert client.delete(f"/api/prompts/{p1['id']}").status_code == 200
