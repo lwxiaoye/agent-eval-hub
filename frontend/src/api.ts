@@ -12,9 +12,12 @@ import type {
   IngestedTraceInfo,
   JudgeScoreType,
   JudgeTemplateInfo,
+  MatrixCompareResponse,
   OnlineEvalRuleInfo,
+  OtlpThreadInfo,
   PairwiseCompareResponse,
   PlaygroundRunResponse,
+  ProjectInfo,
   PromptTemplateInfo,
   ProtocolType,
   RunDiffResponse,
@@ -196,4 +199,12 @@ export const evalApi = {
   deletePrompt: (id: string) => request<{ deleted: boolean }>(`/api/prompts/${id}`, { method: 'DELETE' }),
   runPlayground: (payload: { agent_id: string; user_prompt: string; system_prompt?: string; model?: string; temperature?: number }) =>
     request<PlaygroundRunResponse>('/api/playground/run', { method: 'POST', body: JSON.stringify(payload) }),
+
+  matrixCompareRuns: (runIds: string[]) =>
+    request<MatrixCompareResponse>('/api/runs/matrix', { method: 'POST', body: JSON.stringify({ run_ids: runIds }) }),
+  listOtlpThreads: (limit = 50) =>
+    request<{ items: OtlpThreadInfo[] }>(`/api/otel/threads?limit=${limit}`),
+  listProjects: () => request<{ items: ProjectInfo[] }>('/api/projects'),
+  createProject: (payload: { name: string; description?: string }) =>
+    request<ProjectInfo>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
 };

@@ -36,10 +36,20 @@ class Base(DeclarativeBase):
     pass
 
 
+class ProjectRow(Base):
+    __tablename__ = "eval_projects"
+
+    id = Column(String(64), primary_key=True)
+    name = Column(String(160), nullable=False)
+    description = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+
+
 class AgentTargetRow(Base):
     __tablename__ = "eval_agents"
 
     id = Column(String(64), primary_key=True)
+    project_id = Column(String(64), nullable=False, default="default", index=True)
     name = Column(String(160), nullable=False)
     short_name = Column(String(64), nullable=False)
     avatar = Column(String(8), nullable=False, default="AG")
@@ -55,6 +65,7 @@ class DatasetRow(Base):
     __tablename__ = "eval_datasets"
 
     id = Column(String(64), primary_key=True)
+    project_id = Column(String(64), nullable=False, default="default", index=True)
     name = Column(String(180), nullable=False)
     description = Column(Text, nullable=False, default="")
     origin = Column(String(16), nullable=False, default="custom")  # system | custom
@@ -295,6 +306,12 @@ class Database:
         inspector = inspect(self.engine)
         json_sql = "JSONB" if self.dialect_name == "postgresql" else "JSON"
         table_additions = {
+            "eval_agents": [
+                ("project_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
+            ],
+            "eval_datasets": [
+                ("project_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
+            ],
             "eval_cases": [
                 ("turns", f"{json_sql} NOT NULL DEFAULT '[]'"),
             ],

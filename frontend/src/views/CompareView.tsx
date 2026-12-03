@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from 'react';
 import { evalApi } from '../api';
 import { tr } from '../i18n';
-import type { AgentItem, EvalRunInfo, LangMode, PairwiseCompareResponse, RunDiffResponse, ToastKind } from '../types';
+import type { AgentItem, EvalRunInfo, LangMode, MatrixCompareResponse, PairwiseCompareResponse, RunDiffResponse, ToastKind } from '../types';
 
 interface CompareViewProps {
   lang: LangMode;
@@ -16,9 +16,32 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
   const completedRuns = runs.filter((r) => r.status === 'completed');
   const [baselineId, setBaselineId] = useState(diff?.baseline_run_id || '');
   const [currentId, setCurrentId] = useState(diff?.current_run_id || '');
+  const [mode, setMode] = useState<'pair' | 'matrix'>('pair');
+  const [matrixIds, setMatrixIds] = useState<string[]>(() => completedRuns.slice(0, 3).map((r) => r.id));
+  const [matrixData, setMatrixData] = useState<MatrixCompareResponse | null>(null);
+  const [loadingMatrix, setLoadingMatrix] = useState(false);
   const [expandedCaseId, setExpandedCaseId] = useState<string | null>(null);
   const [pairwise, setPairwise] = useState<PairwiseCompareResponse | null>(null);
   const [runningPairwise, setRunningPairwise] = useState(false);
+
+  const loadMatrix = async (ids: string[]) => {
+    if (ids.length < 2) return;
+    setLoadingMatrix(true);
+    try {
+      setMatrixData(await evalApi.matrixCompareRuns(ids));
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    } finally {
+      setLoadingMatrix(false);
+    }
+  };
+
+  useEffect(() => {
+    if (mode === 'matrix' && matrixIds.length >= 2) {
+      void loadMatrix(matrixIds);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, matrixIds.join(',')]);
 
   useEffect(() => {
     setPairwise(null);
@@ -76,43 +99,77 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
                 : 'Select any two runs for side-by-side diff or AI Pairwise blind win-rate comparison.'}
             </div>
           </div>
-          {diff && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className={`chip ${diff.pass_rate_delta >= 0 ? 'chip-jade' : 'chip-rose'} mono`}>
-                {lang === 'zh' ? '通过率' : 'Pass'} {diff.pass_rate_delta >= 0 ? '+' : ''}
-                {diff.pass_rate_delta}%
-              </span>
-              <span className="chip chip-jade mono">
-                {lang === 'zh' ? '修复' : 'Fixed'} {diff.fixed_count}
-              </span>
-              <span className={`chip ${diff.regression_count > 0 ? 'chip-rose' : ''} mono`}>
-                {lang === 'zh' ? '回归' : 'Regressed'} {diff.regression_count}
-              </span>
-              {diff.total_cost_delta_usd != null && (
-                <span className="chip mono">
-                  Cost Δ {diff.total_cost_delta_usd >= 0 ? '+' : '-'}${Math.abs(diff.total_cost_delta_usd).toFixed(4)}
-                </span>
-              )}
-              <button
-                type="button"
-                className="btn-primary"
-                style={{ padding: '6px 13px', fontSize: 12 }}
-                disabled={runningPairwise || !baselineId || !currentId}
-                onClick={() => void handleRunPairwise()}
-              >
-                {runningPairwise
-                  ? lang === 'zh'
-                    ? 'AI 盲测裁决中...'
-                    : 'Running Pairwise...'
-                  : lang === 'zh'
-                    ? 'AI 盲测胜率 (A vs B)'
-                    : 'Run Pairwise A vs B'}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="seg">
+              <button type="button" className={`seg-btn ${mode === 'pair' ? 'is-active' : ''}`} onClick={() => setMode('pair')}>
+                {lang === 'zh' ? '双版本 Diff' : 'A vs B Diff'}
+              </button>
+              <button type="button" className={`seg-btn ${mode === 'matrix' ? 'is-active' : ''}`} onClick={() => setMode('matrix')}>
+                {lang === 'zh' ? '多模型矩阵 (2-5)' : 'Multi-Run Matrix'}
               </button>
             </div>
-          )}
+            {mode === 'pair' && diff && (
+              <>
+                <span className={`chip ${diff.pass_rate_delta >= 0 ? 'chip-jade' : 'chip-rose'} mono`}>
+                  {lang === 'zh' ? '通过率' : 'Pass'} {diff.pass_rate_delta >= 0 ? '+' : ''}
+                  {diff.pass_rate_delta}%
+                </span>
+                <span className="chip chip-jade mono">
+                  {lang === 'zh' ? '修复' : 'Fixed'} {diff.fixed_count}
+                </span>
+                <span className={`chip ${diff.regression_count > 0 ? 'chip-rose' : ''} mono`}>
+                  {lang === 'zh' ? '回归' : 'Regressed'} {diff.regression_count}
+                </span>
+                {diff.total_cost_delta_usd != null && (
+                  <span className="chip mono">
+                    Cost Δ {diff.total_cost_delta_usd >= 0 ? '+' : '-'}${Math.abs(diff.total_cost_delta_usd).toFixed(4)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ padding: '6px 13px', fontSize: 12 }}
+                  disabled={runningPairwise || !baselineId || !currentId}
+                  onClick={() => void handleRunPairwise()}
+                >
+                  {runningPairwise
+                    ? lang === 'zh'
+                      ? 'AI 盲测裁决中...'
+                      : 'Running Pairwise...'
+                    : lang === 'zh'
+                      ? 'AI 盲测胜率 (A vs B)'
+                      : 'Run Pairwise A vs B'}
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
-        {completedRuns.length >= 2 && (
+        {mode === 'matrix' && completedRuns.length >= 2 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginTop: 14 }}>
+            {completedRuns.slice(0, 10).map((r) => {
+              const on = matrixIds.includes(r.id);
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  className={on ? 'chip chip-indigo' : 'chip'}
+                  style={{ cursor: 'pointer', border: on ? '1px solid var(--slate-indigo)' : '1px solid var(--border-soft)', padding: '5px 10px' }}
+                  onClick={() => {
+                    setMatrixIds((prev) =>
+                      prev.includes(r.id) ? prev.filter((x) => x !== r.id) : prev.length < 5 ? [...prev, r.id] : prev,
+                    );
+                  }}
+                >
+                  {on ? '✓ ' : '+ '}
+                  {agentNameMap.get(r.agent_id) || r.agent_id} · {r.label} ({r.summary.pass_rate}%)
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {mode === 'pair' && completedRuns.length >= 2 && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 14, flexWrap: 'wrap' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--ink-secondary)' }}>
               <span>{tr(lang, 'baseline')} (A):</span>
@@ -187,7 +244,66 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
         </div>
       )}
 
-      {!diff ? (
+      {mode === 'matrix' ? (
+        loadingMatrix ? (
+          <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--ink-muted)' }}>
+            {lang === 'zh' ? '正在计算多模型横评矩阵...' : 'Computing matrix...'}
+          </div>
+        ) : !matrixData || matrixData.columns.length < 2 ? (
+          <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--ink-muted)' }}>
+            {lang === 'zh' ? '请在上方勾选 2~5 次已完成评测进行同屏矩阵对比。' : 'Select 2-5 completed runs above.'}
+          </div>
+        ) : (
+          <div className="card anim-in" style={{ overflowX: 'auto' }}>
+            <table className="atelier-table">
+              <thead>
+                <tr>
+                  <th>{tr(lang, 'thCase')}</th>
+                  {matrixData.columns.map((col) => (
+                    <th key={col.run_id}>
+                      <div>{agentNameMap.get(col.agent_id) || col.agent_id}</div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)', fontWeight: 500 }}>
+                        {col.label} · {col.pass_rate}% · ${col.total_cost_usd.toFixed(4)}
+                      </div>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {matrixData.rows.map((row) => (
+                  <tr key={row.case_id}>
+                    <td>
+                      <span className="mono" style={{ color: 'var(--ink-muted)', marginRight: 8 }}>
+                        {row.case_id}
+                      </span>
+                      <strong>{row.case_title}</strong>
+                    </td>
+                    {matrixData.columns.map((col) => {
+                      const cell = row.cells[col.run_id];
+                      return (
+                        <td key={col.run_id}>
+                          {cell ? (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <span className={`chip ${cell.passed ? 'chip-jade' : 'chip-rose'}`}>
+                                {cell.passed ? passText : failText}
+                              </span>
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                {(cell.latency_ms / 1000).toFixed(2)}s
+                              </span>
+                            </div>
+                          ) : (
+                            <span style={{ color: 'var(--ink-muted)' }}>—</span>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      ) : !diff ? (
         <div className="card anim-in" style={{ padding: '40px 24px', textAlign: 'center', color: 'var(--ink-muted)' }}>
           {lang === 'zh'
             ? '至少需要 2 次已完成评测才可进行版本对比。请点击右上角「发起评测」或在上方选择对比版本。'

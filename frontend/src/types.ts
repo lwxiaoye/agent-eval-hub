@@ -408,3 +408,40 @@ export interface PlaygroundRunResponse {
   spans: SpanRecord[];
   error?: string | null;
 }
+
+export interface MatrixCompareResponse {
+  columns: Array<{
+    run_id: string;
+    agent_id: string;
+    label: string;
+    pass_rate: number;
+    hard_gates_all_pass: boolean;
+    p95_latency_ms: number;
+    total_cost_usd: number;
+    total_cases: number;
+  }>;
+  rows: Array<{
+    case_id: string;
+    case_title: string;
+    cells: Record<string, { passed: boolean; latency_ms: number; cost_usd: number; diagnosis: string } | null>;
+  }>;
+}
+
+export interface OtlpThreadInfo {
+  session_id: string;
+  service_name: string;
+  trace_count: number;
+  total_duration_ms: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  error_count: number;
+  latest_at: string;
+  traces: IngestedTraceInfo[];
+}
+
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+}

@@ -683,3 +683,68 @@ def test_m3_sdk_traceable_prompts_and_playground(tmp_path: Path):
         assert pg.status_code == 200
         assert pg.json()["answer"] != ""
         assert client.delete(f"/api/prompts/{p1['id']}").status_code == 200
+
+
+def test_m4_matrix_otlp_threads_projects_and_rbac(tmp_path: Path):
+    db_url = f"sqlite:///{tmp_path / 'm4.sqlite3'}"
+    app = create_app(
+        Settings(
+            database_url=db_url,
+            admin_token="tok-admin",
+            reviewer_token="tok-reviewer",
+            viewer_token="tok-viewer",
+        )
+    )
+    h_admin = {"Authorization": "Bearer tok-admin"}
+    h_reviewer = {"Authorization": "Bearer tok-reviewer"}
+    h_viewer = {"Authorization": "Bearer tok-viewer"}
+
+    with TestClient(app) as client:
+        # 1. RBAC enforcement: viewer can read, cannot create; reviewer can annotate; admin can do all
+        assert client.get("/api/projects", headers=h_viewer).status_code == 200
+        assert client.post("/api/projects", headers=h_viewer, json={"name": "Denied"}).status_code == 403
+        proj = client.post("/api/projects", headers=h_admin, json={"id": "finance", "name": "财务项目空间"})
+        assert proj.status_code == 200
+
+        # Project isolation via X-Project-Id
+        fin_ag = client.post(
+            "/api/agents",
+            headers={**h_admin, "X-Project-Id": "finance"},
+            json={"name": "Finance Bot", "protocol": "demo_mock", "endpoint": "http://fin"},
+        )
+        assert fin_ag.status_code == 200
+        fin_list = client.get("/api/agents", headers={**h_viewer, "X-Project-Id": "finance"}).json()["items"]
+        assert len(fin_list) == 1 and fin_list[0]["name"] == "Finance Bot"
+
+        # 2. Multi-run Matrix comparison (3 runs)
+        r1 = client.post("/api/runs?sync=true", headers=h_admin, json={"agent_id": "rag-enterprise", "dataset_ids": ["sys-rag-core"]}).json()
+        r2 = client.post("/api/runs?sync=true", headers=h_admin, json={"agent_id": "rag-enterprise", "dataset_ids": ["sys-rag-core"]}).json()
+        r3 = client.post("/api/runs?sync=true", headers=h_admin, json={"agent_id": fin_ag.json()["id"], "dataset_ids": ["sys-rag-core"]}).json()
+        mx = client.post("/api/runs/matrix", headers=h_viewer, json={"run_ids": [r1["id"], r2["id"], r3["id"]]})
+        assert mx.status_code == 200
+        assert len(mx.json()["columns"]) == 3
+        assert len(mx.json()["rows"]) == 5
+
+        # Reviewer can annotate a result, viewer cannot
+        res_id = r1["results"][0]["id"]
+        assert client.post(f"/api/results/{res_id}/annotate", headers=h_viewer, json={"verdict": "pass"}).status_code == 403
+        assert client.post(f"/api/results/{res_id}/annotate", headers=h_reviewer, json={"verdict": "pass"}).status_code == 200
+
+        # 3. OTLP Thread aggregation by session_id
+        for idx in (1, 2):
+            client.post(
+                "/api/otel/v1/traces",
+                headers=h_admin,
+                json={
+                    "resourceSpans": [
+                        {
+                            "resource": {"attributes": {"service.name": "chat-prod", "session.id": "thread-777"}},
+                            "scopeSpans": [{"spans": [{"traceId": f"th-tr-{idx}", "spanId": f"s-{idx}", "name": "llm.reply", "startTimeMs": 0, "durationMs": 200}]}],
+                        }
+                    ]
+                },
+            )
+        threads = client.get("/api/otel/threads", headers=h_viewer).json()["items"]
+        t777 = next(t for t in threads if t["session_id"] == "thread-777")
+        assert t777["trace_count"] == 2
+        assert t777["total_duration_ms"] == 400.0

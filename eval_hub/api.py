@@ -39,12 +39,14 @@ from .schemas import (
     EvalScheduleUpdate,
     JudgeTemplateCreate,
     JudgeTemplateUpdate,
+    MatrixCompareRequest,
     OnlineEvalRuleCreate,
     OnlineEvalRuleUpdate,
     PairwiseCompareResponse,
     PairwiseItem,
     PlaygroundRunRequest,
     PlaygroundRunResponse,
+    ProjectCreate,
     PromoteToDatasetRequest,
     PromptTemplateCreate,
     TargetOutput,
@@ -178,12 +180,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    def require_admin(authorization: str | None = Header(default=None)) -> None:
-        if not cfg.admin_token:
-            return
-        expected = f"Bearer {cfg.admin_token}"
-        if authorization != expected:
-            raise HTTPException(status_code=403, detail="Admin bearer token required")
+    _ROLE_RANK = {"viewer": 1, "reviewer": 2, "admin": 3}
+
+    def _resolve_role(authorization: str | None) -> str:
+        # Zero login prompt when no tokens are configured
+        if not (cfg.admin_token or cfg.reviewer_token or cfg.viewer_token):
+            return "admin"
+        token = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        if cfg.admin_token and token == cfg.admin_token:
+            return "admin"
+        if cfg.reviewer_token and token == cfg.reviewer_token:
+            return "reviewer"
+        if cfg.viewer_token and token == cfg.viewer_token:
+            return "viewer"
+        raise HTTPException(status_code=403, detail="Valid role bearer token required")
+
+    def require_role(min_role: str):
+        def _dep(authorization: str | None = Header(default=None)) -> str:
+            role = _resolve_role(authorization)
+            if _ROLE_RANK.get(role, 0) < _ROLE_RANK.get(min_role, 3):
+                raise HTTPException(status_code=403, detail=f"Role '{min_role}' or higher required (current: '{role}')")
+            return role
+
+        return _dep
+
+    require_admin = require_role("admin")
+    require_reviewer = require_role("reviewer")
+    require_viewer = require_role("viewer")
 
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.is_dir():
@@ -233,10 +258,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         d["auth_masked"] = auth_masked
         return d
 
+    # ------------------------- Projects (Multi-Workspace) -------------------------
+    @app.get("/api/projects", dependencies=[Depends(require_viewer)])
+    async def list_projects():
+        return {"items": [p.model_dump(mode="json") for p in repo.list_projects()]}
+
+    @app.post("/api/projects", dependencies=[Depends(require_admin)])
+    async def create_project(payload: ProjectCreate):
+        return repo.create_project(payload).model_dump(mode="json")
+
+    @app.delete("/api/projects/{project_id}", dependencies=[Depends(require_admin)])
+    async def delete_project(project_id: str):
+        if not repo.delete_project(project_id):
+            raise HTTPException(status_code=400, detail="Project not found or default project cannot be deleted")
+        return {"deleted": True, "id": project_id}
+
     # ------------------------- Agents Registry -------------------------
-    @app.get("/api/agents", dependencies=[Depends(require_admin)])
-    async def list_agents():
-        agents = repo.list_agents()
+    @app.get("/api/agents", dependencies=[Depends(require_viewer)])
+    async def list_agents(x_project_id: str | None = Header(default=None)):
+        agents = repo.list_agents(project_id=x_project_id or None)
         out = []
         for a in agents:
             runs = repo.list_runs(agent_id=a.id, limit=6)
@@ -258,8 +298,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"items": out}
 
     @app.post("/api/agents", dependencies=[Depends(require_admin)])
-    async def create_agent(payload: AgentTargetCreate):
-        agent = repo.create_agent(payload)
+    async def create_agent(payload: AgentTargetCreate, x_project_id: str | None = Header(default=None)):
+        agent = repo.create_agent(payload, project_id=x_project_id or "default")
         return _mask_agent(agent)
 
     @app.patch("/api/agents/{agent_id}", dependencies=[Depends(require_admin)])
@@ -287,12 +327,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await adapter.health_check(agent)
 
     # ------------------------- Datasets Hub (System + Custom Import) -------------------------
-    @app.get("/api/datasets", dependencies=[Depends(require_admin)])
+    @app.get("/api/datasets", dependencies=[Depends(require_viewer)])
     async def list_datasets(
         origin: str | None = Query(default=None),
         agent_id: str | None = Query(default=None),
+        x_project_id: str | None = Header(default=None),
     ):
-        items = repo.list_datasets(origin=origin, agent_id=agent_id, include_cases=True)
+        items = repo.list_datasets(origin=origin, agent_id=agent_id, project_id=x_project_id or None, include_cases=True)
         return {"items": [d.model_dump(mode="json") for d in items]}
 
     @app.get("/api/datasets/{dataset_id}", dependencies=[Depends(require_admin)])
@@ -556,6 +597,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Baseline run not found")
         return diff.model_dump(mode="json")
 
+    @app.post("/api/runs/matrix", dependencies=[Depends(require_viewer)])
+    async def matrix_compare_runs(payload: MatrixCompareRequest):
+        return repo.compute_matrix(payload.run_ids)
+
     @app.post("/api/runs/{run_id}/pairwise", dependencies=[Depends(require_admin)])
     async def pairwise_compare_runs(run_id: str, baseline_id: str | None = Query(default=None)):
         cur = repo.get_run(run_id, include_results=True)
@@ -644,7 +689,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"deleted": True, "id": template_id}
 
     # ------------------------- Human Annotation & Review Queue -------------------------
-    @app.get("/api/annotations/queue", dependencies=[Depends(require_admin)])
+    @app.get("/api/annotations/queue", dependencies=[Depends(require_viewer)])
     async def get_annotation_queue(
         run_id: str | None = Query(default=None),
         agent_id: str | None = Query(default=None),
@@ -654,14 +699,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         res = repo.get_annotation_queue(run_id=run_id, agent_id=agent_id, status=status, limit=limit)
         return res.model_dump(mode="json")
 
-    @app.post("/api/results/{result_id}/annotate", dependencies=[Depends(require_admin)])
+    @app.post("/api/results/{result_id}/annotate", dependencies=[Depends(require_reviewer)])
     async def annotate_result(result_id: str, payload: AnnotationCreate):
         ann = repo.upsert_annotation(result_id, payload)
         if ann is None:
             raise HTTPException(status_code=404, detail="Evaluation result not found")
         return ann.model_dump(mode="json")
 
-    @app.post("/api/results/{result_id}/promote-to-dataset", dependencies=[Depends(require_admin)])
+    @app.post("/api/results/{result_id}/promote-to-dataset", dependencies=[Depends(require_reviewer)])
     async def promote_result_to_dataset(result_id: str, payload: PromoteToDatasetRequest):
         ds = repo.promote_result_to_dataset(result_id, payload)
         if ds is None:
@@ -758,7 +803,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         res["enqueued_for_review"] = enqueued_for_review
         return res
 
-    @app.get("/api/otel/traces", dependencies=[Depends(require_admin)])
+    @app.get("/api/otel/traces", dependencies=[Depends(require_viewer)])
     async def list_ingested_traces(
         service_name: str | None = Query(default=None),
         session_id: str | None = Query(default=None),
@@ -767,6 +812,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         items = repo.list_ingested_traces(service_name=service_name, session_id=session_id, run_id=run_id, limit=limit)
         return {"items": [t.model_dump(mode="json") for t in items]}
+
+    @app.get("/api/otel/threads", dependencies=[Depends(require_viewer)])
+    async def list_otlp_threads(limit: int = Query(default=50, ge=1, le=200)):
+        return {"items": repo.list_otlp_threads(limit=limit)}
 
     # ------------------------- Online Eval Rules -------------------------
     @app.get("/api/online-rules", dependencies=[Depends(require_admin)])

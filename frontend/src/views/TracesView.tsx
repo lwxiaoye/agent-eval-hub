@@ -9,6 +9,7 @@ import type {
   JudgeTemplateInfo,
   LangMode,
   OnlineEvalRuleInfo,
+  OtlpThreadInfo,
   ToastKind,
 } from '../types';
 
@@ -25,6 +26,9 @@ interface TracesViewProps {
 export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInspectTrace, onToast }: TracesViewProps) {
   const [tab, setTab] = useState<'eval' | 'otlp' | 'rules'>('eval');
   const [otlpTraces, setOtlpTraces] = useState<IngestedTraceInfo[]>([]);
+  const [otlpThreads, setOtlpThreads] = useState<OtlpThreadInfo[]>([]);
+  const [otlpMode, setOtlpMode] = useState<'traces' | 'threads'>('traces');
+  const [otlpQuery, setOtlpQuery] = useState('');
   const [loadingOtlp, setLoadingOtlp] = useState(false);
 
   const [rules, setRules] = useState<OnlineEvalRuleInfo[]>([]);
@@ -47,10 +51,15 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
   useEffect(() => {
     if (tab === 'otlp') {
       setLoadingOtlp(true);
-      evalApi
-        .listIngestedTraces(50)
-        .then((res) => setOtlpTraces(res.items))
-        .catch(() => setOtlpTraces([]))
+      Promise.all([evalApi.listIngestedTraces(50), evalApi.listOtlpThreads(50)])
+        .then(([trRes, thRes]) => {
+          setOtlpTraces(trRes.items);
+          setOtlpThreads(thRes.items);
+        })
+        .catch(() => {
+          setOtlpTraces([]);
+          setOtlpThreads([]);
+        })
         .finally(() => setLoadingOtlp(false));
     } else if (tab === 'rules') {
       void loadRules();
@@ -219,10 +228,59 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
 
       {tab === 'otlp' && (
         <>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
+            <input
+              className="input"
+              style={{ maxWidth: 320, background: 'var(--bg-card)', fontSize: 12.5 }}
+              placeholder={lang === 'zh' ? '按服务名、Session ID 或 Span 名搜索...' : 'Filter by service, session, or span...'}
+              value={otlpQuery}
+              onChange={(e) => setOtlpQuery(e.target.value)}
+            />
+            <div className="seg">
+              <button type="button" className={`seg-btn ${otlpMode === 'traces' ? 'is-active' : ''}`} onClick={() => setOtlpMode('traces')}>
+                {lang === 'zh' ? '按 Trace 列表' : 'Traces'} ({otlpTraces.length})
+              </button>
+              <button type="button" className={`seg-btn ${otlpMode === 'threads' ? 'is-active' : ''}`} onClick={() => setOtlpMode('threads')}>
+                {lang === 'zh' ? '按会话聚合 (Threads)' : 'Threads'} ({otlpThreads.length})
+              </button>
+            </div>
+          </div>
+
           {loadingOtlp ? (
             <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--ink-muted)' }}>
               {lang === 'zh' ? '正在加载 OTLP 上报链路...' : 'Loading OTLP traces...'}
             </div>
+          ) : otlpMode === 'threads' ? (
+            otlpThreads.length === 0 ? (
+              <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--ink-muted)' }}>
+                {lang === 'zh' ? '暂无聚合会话数据' : 'No OTLP threads yet'}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {otlpThreads
+                  .filter(
+                    (th) =>
+                      !otlpQuery.trim() ||
+                      th.session_id.toLowerCase().includes(otlpQuery.toLowerCase()) ||
+                      th.service_name.toLowerCase().includes(otlpQuery.toLowerCase()),
+                  )
+                  .map((th) => (
+                    <div key={th.session_id} className="card" style={{ padding: '16px 20px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="chip chip-indigo mono">{th.service_name}</span>
+                          <strong className="mono" style={{ fontSize: 13.5 }}>{th.session_id}</strong>
+                          <span className="chip mono">{th.trace_count} {lang === 'zh' ? '条 Trace' : 'traces'}</span>
+                          {th.error_count > 0 && <span className="chip chip-rose">{th.error_count} {lang === 'zh' ? '异常' : 'errors'}</span>}
+                        </div>
+                        <span className="mono" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                          {(th.total_duration_ms / 1000).toFixed(2)}s · {th.total_tokens} tok · ${th.total_cost_usd.toFixed(4)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )
           ) : otlpTraces.length === 0 ? (
             <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--ink-muted)' }}>
               <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--ink-primary)', marginBottom: 6 }}>
@@ -234,7 +292,15 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {otlpTraces.map((t) => {
+              {otlpTraces
+                .filter(
+                  (t) =>
+                    !otlpQuery.trim() ||
+                    t.service_name.toLowerCase().includes(otlpQuery.toLowerCase()) ||
+                    (t.session_id || '').toLowerCase().includes(otlpQuery.toLowerCase()) ||
+                    (t.root_span_name || '').toLowerCase().includes(otlpQuery.toLowerCase()),
+                )
+                .map((t) => {
                 const spans = t.spans || [];
                 const totalMs = spans.reduce((s, x) => s + Number(x.duration_ms || 0), 0) || 1;
                 return (

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 class Settings:
     database_url: str
     admin_token: str = ""
+    reviewer_token: str = ""
+    viewer_token: str = ""
     judge_api_base: str = ""
     judge_api_key: str = ""
     judge_model: str = "gpt-4o-mini"
@@ -29,6 +31,8 @@ class Settings:
                 "postgresql+psycopg://evalhub:evalhub_secret@localhost:5432/evalhub",
             ),
             admin_token=os.getenv("EVAL_HUB_ADMIN_TOKEN", "").strip(),
+            reviewer_token=os.getenv("EVAL_HUB_REVIEWER_TOKEN", "").strip(),
+            viewer_token=os.getenv("EVAL_HUB_VIEWER_TOKEN", "").strip(),
             judge_api_base=os.getenv("JUDGE_API_BASE", "").strip(),
             judge_api_key=os.getenv("JUDGE_API_KEY", "").strip(),
             judge_model=os.getenv("JUDGE_MODEL", "gpt-4o-mini").strip(),

@@ -557,3 +557,20 @@ class PlaygroundRunResponse(BaseModel):
     estimated_cost_usd: float
     spans: list[SpanRecord] = Field(default_factory=list)
     error: str | None = None
+
+
+class MatrixCompareRequest(BaseModel):
+    run_ids: list[str] = Field(..., min_length=2, max_length=6)
+
+
+class ProjectCreate(BaseModel):
+    id: str | None = None
+    name: str = Field(..., min_length=1, max_length=160)
+    description: str = ""
+
+
+class ProjectInfo(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    created_at: datetime = Field(default_factory=utc_now)

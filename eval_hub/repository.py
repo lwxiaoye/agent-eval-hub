@@ -24,6 +24,7 @@ from .db import (
     IngestedTraceRow,
     JudgeTemplateRow,
     OnlineEvalRuleRow,
+    ProjectRow,
     PromptTemplateRow,
 )
 from .pricing import estimate_cost_usd
@@ -53,6 +54,8 @@ from .schemas import (
     OnlineEvalRuleCreate,
     OnlineEvalRuleInfo,
     OnlineEvalRuleUpdate,
+    ProjectCreate,
+    ProjectInfo,
     PromoteToDatasetRequest,
     PromptTemplateCreate,
     PromptTemplateInfo,
@@ -81,10 +84,63 @@ class EvalRepository:
         self.db = db
         self.cipher = cipher or SecretCipher("")
 
-    # ------------------------- Agents -------------------------
-    def list_agents(self) -> list[AgentTarget]:
+    # ------------------------- Projects -------------------------
+    def ensure_default_project(self) -> None:
         with self.db.session() as s:
-            rows = s.scalars(select(AgentTargetRow).order_by(AgentTargetRow.created_at.asc())).all()
+            if s.get(ProjectRow, "default") is None:
+                s.add(
+                    ProjectRow(
+                        id="default",
+                        name="默认工作空间",
+                        description="默认评测中台项目空间",
+                        created_at=_utc_now(),
+                    )
+                )
+                s.commit()
+
+    def list_projects(self) -> list[ProjectInfo]:
+        self.ensure_default_project()
+        with self.db.session() as s:
+            rows = s.scalars(select(ProjectRow).order_by(ProjectRow.created_at.asc())).all()
+            return [
+                ProjectInfo(id=r.id, name=r.name, description=r.description, created_at=r.created_at)
+                for r in rows
+            ]
+
+    def create_project(self, payload: ProjectCreate) -> ProjectInfo:
+        pid = (payload.id or _short_id("proj")).strip()
+        with self.db.session() as s:
+            row = s.get(ProjectRow, pid)
+            if row is None:
+                row = ProjectRow(
+                    id=pid,
+                    name=payload.name.strip(),
+                    description=payload.description.strip(),
+                    created_at=_utc_now(),
+                )
+                s.add(row)
+                s.commit()
+                s.refresh(row)
+            return ProjectInfo(id=row.id, name=row.name, description=row.description, created_at=row.created_at)
+
+    def delete_project(self, project_id: str) -> bool:
+        if project_id == "default":
+            return False
+        with self.db.session() as s:
+            row = s.get(ProjectRow, project_id)
+            if row is None:
+                return False
+            s.delete(row)
+            s.commit()
+            return True
+
+    # ------------------------- Agents -------------------------
+    def list_agents(self, *, project_id: str | None = None) -> list[AgentTarget]:
+        with self.db.session() as s:
+            stmt = select(AgentTargetRow).order_by(AgentTargetRow.created_at.asc())
+            if project_id:
+                stmt = stmt.where(AgentTargetRow.project_id == project_id)
+            rows = s.scalars(stmt).all()
             return [self._to_agent(r) for r in rows]
 
     def get_agent(self, agent_id: str) -> AgentTarget | None:
@@ -92,7 +148,7 @@ class EvalRepository:
             row = s.get(AgentTargetRow, agent_id)
             return self._to_agent(row) if row else None
 
-    def create_agent(self, payload: AgentTargetCreate) -> AgentTarget:
+    def create_agent(self, payload: AgentTargetCreate, *, project_id: str = "default") -> AgentTarget:
         agent_id = (payload.id or _short_id("agent")).strip()
         short_name = (payload.short_name or payload.name[:16]).strip()
         avatar = (payload.avatar or payload.name[:2].upper()).strip()[:4]
@@ -101,6 +157,7 @@ class EvalRepository:
             if row is None:
                 row = AgentTargetRow(
                     id=agent_id,
+                    project_id=project_id or "default",
                     name=payload.name.strip(),
                     short_name=short_name,
                     avatar=avatar,
@@ -200,12 +257,15 @@ class EvalRepository:
         *,
         origin: str | None = None,
         agent_id: str | None = None,
+        project_id: str | None = None,
         include_cases: bool = True,
     ) -> list[DatasetInfo]:
         with self.db.session() as s:
             stmt = select(DatasetRow).order_by(DatasetRow.origin.desc(), DatasetRow.created_at.desc())
             if origin in ("system", "custom"):
                 stmt = stmt.where(DatasetRow.origin == origin)
+            if project_id:
+                stmt = stmt.where((DatasetRow.origin == "system") | (DatasetRow.project_id == project_id))
             rows = s.scalars(stmt).all()
 
             bindings = s.scalars(select(DatasetBindingRow)).all()
@@ -275,7 +335,7 @@ class EvalRepository:
                 cases=[self._to_case(c) for c in cases],
             )
 
-    def create_dataset(self, payload: DatasetCreate) -> DatasetInfo:
+    def create_dataset(self, payload: DatasetCreate, *, project_id: str = "default") -> DatasetInfo:
         ds_id = (payload.id or _short_id("custom" if payload.origin == "custom" else "sys")).strip()
         now = _utc_now()
         with self.db.session() as s:
@@ -283,6 +343,7 @@ class EvalRepository:
             if row is None:
                 row = DatasetRow(
                     id=ds_id,
+                    project_id=project_id or "default",
                     name=payload.name.strip(),
                     description=payload.description.strip(),
                     origin=payload.origin,
@@ -1704,6 +1765,83 @@ class EvalRepository:
             last_status=r.last_status,
             created_at=r.created_at,
         )
+
+    def compute_matrix(self, run_ids: list[str]) -> dict[str, Any]:
+        """Compute multi-run (2-6 runs) side-by-side matrix across cases, latency, cost, and pass rates."""
+        runs: list[EvalRunInfo] = []
+        for rid in dict.fromkeys(run_ids):
+            r = self.get_run(rid, include_results=True)
+            if r is not None:
+                runs.append(r)
+        columns = [
+            {
+                "run_id": r.id,
+                "agent_id": r.agent_id,
+                "label": r.label,
+                "pass_rate": r.summary.pass_rate,
+                "hard_gates_all_pass": r.summary.hard_gates_all_pass,
+                "p95_latency_ms": r.summary.p95_latency_ms,
+                "total_cost_usd": r.summary.total_cost_usd,
+                "total_cases": r.summary.total_cases,
+            }
+            for r in runs
+        ]
+        case_order: list[str] = []
+        case_titles: dict[str, str] = {}
+        run_case_maps: dict[str, dict[str, EvalResultRecord]] = {}
+        for r in runs:
+            cmap: dict[str, EvalResultRecord] = {}
+            for res in r.results:
+                cmap[res.case_id] = res
+                if res.case_id not in case_titles:
+                    case_order.append(res.case_id)
+                    case_titles[res.case_id] = res.case_title
+            run_case_maps[r.id] = cmap
+
+        rows = []
+        for cid in case_order:
+            cells: dict[str, Any] = {}
+            for r in runs:
+                rec = run_case_maps[r.id].get(cid)
+                cells[r.id] = (
+                    {
+                        "passed": rec.passed,
+                        "latency_ms": rec.latency_ms,
+                        "cost_usd": rec.estimated_cost_usd,
+                        "diagnosis": rec.diagnosis,
+                    }
+                    if rec
+                    else None
+                )
+            rows.append({"case_id": cid, "case_title": case_titles[cid], "cells": cells})
+        return {"columns": columns, "rows": rows}
+
+    def list_otlp_threads(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Group ingested OTLP traces by session_id into chronological conversation threads."""
+        traces = self.list_ingested_traces(limit=200)
+        grouped: dict[str, list[IngestedTraceInfo]] = {}
+        for t in traces:
+            key = t.session_id or f"single:{t.trace_id}"
+            grouped.setdefault(key, []).append(t)
+
+        threads: list[dict[str, Any]] = []
+        for sess_id, t_list in grouped.items():
+            ordered = sorted(t_list, key=lambda x: x.created_at)
+            threads.append(
+                {
+                    "session_id": sess_id,
+                    "service_name": ordered[-1].service_name,
+                    "trace_count": len(ordered),
+                    "total_duration_ms": round(sum(x.total_duration_ms for x in ordered), 1),
+                    "total_tokens": sum(x.total_tokens for x in ordered),
+                    "total_cost_usd": round(sum(x.estimated_cost_usd for x in ordered), 6),
+                    "error_count": sum(1 for x in ordered if x.status == "error" or x.online_passed is False),
+                    "latest_at": ordered[-1].created_at.isoformat(),
+                    "traces": [x.model_dump(mode="json") for x in ordered],
+                }
+            )
+        threads.sort(key=lambda x: x["latest_at"], reverse=True)
+        return threads[:limit]
 
     # ------------------------- Prompt Version Registry -------------------------
     def list_prompts(self, *, name: str | None = None) -> list[PromptTemplateInfo]:
