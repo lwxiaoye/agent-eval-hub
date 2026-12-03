@@ -52,7 +52,8 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
       setCurrentId((prev) => prev || completedRuns[0].id);
       setBaselineId((prev) => prev || completedRuns[1].id);
     }
-  }, [diff, completedRuns]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [diff?.baseline_run_id, diff?.current_run_id, runs.length]);
 
   const handleRunPairwise = async () => {
     if (!baselineId || !currentId) return;
