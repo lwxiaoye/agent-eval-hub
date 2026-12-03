@@ -19,6 +19,7 @@ const VIEW_TITLE_KEY: Record<ViewKey, string> = {
   datasets: 'navDatasets',
   compare: 'navCompare',
   traces: 'navTraces',
+  review: 'navReview',
   targets: 'navTargets',
 };
 

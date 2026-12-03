@@ -13,9 +13,15 @@ class Settings:
     judge_model: str = "gpt-4o-mini"
     host: str = "0.0.0.0"
     port: int = 8090
+    cors_origins: tuple[str, ...] = ("*",)
+    plugin_dir: str = ""
+    allow_unsafe_plugins: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
+        raw_cors = os.getenv("EVAL_HUB_CORS_ORIGINS", "*").strip()
+        cors_origins = tuple(x.strip() for x in raw_cors.split(",") if x.strip()) or ("*",)
+        allow_unsafe = os.getenv("EVAL_HUB_ALLOW_UNSAFE_PLUGINS", "").strip().lower() in ("1", "true", "yes")
         return cls(
             database_url=os.getenv(
                 "DATABASE_URL",
@@ -27,4 +33,7 @@ class Settings:
             judge_model=os.getenv("JUDGE_MODEL", "gpt-4o-mini").strip(),
             host=os.getenv("EVAL_HUB_HOST", "0.0.0.0").strip(),
             port=int(os.getenv("EVAL_HUB_PORT", "8090")),
+            cors_origins=cors_origins,
+            plugin_dir=os.getenv("EVAL_HUB_PLUGIN_DIR", "").strip(),
+            allow_unsafe_plugins=allow_unsafe,
         )

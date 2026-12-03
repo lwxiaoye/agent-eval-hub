@@ -1,6 +1,6 @@
 export type ThemeMode = 'light' | 'dark';
 export type LangMode = 'zh' | 'en';
-export type ViewKey = 'overview' | 'datasets' | 'compare' | 'traces' | 'targets';
+export type ViewKey = 'overview' | 'datasets' | 'compare' | 'traces' | 'review' | 'targets';
 export type ProtocolType = 'demo_mock' | 'openai_compat' | 'http_generic' | 'mcp_server' | 'python_plugin';
 export type AuthType = 'none' | 'bearer' | 'custom_header' | 'login_exchange';
 export type ToastKind = 'info' | 'success' | 'error';
@@ -24,6 +24,27 @@ export interface ScoreItem {
   reason: string;
 }
 
+export interface TrialRecord {
+  trial_index: number;
+  passed: boolean;
+  hard_gate_passed: boolean;
+  latency_ms: number;
+  ttft_ms?: number | null;
+  steps: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens: number;
+  estimated_cost_usd?: number;
+  failure_category?: string | null;
+  diagnosis: string;
+  answer: string;
+  transcript?: Array<{ role: string; content: string; turn?: number }>;
+  tool_calls: Array<Record<string, unknown>>;
+  retrieved_chunks: Array<Record<string, unknown>>;
+  scores: ScoreItem[];
+  spans: SpanRecord[];
+}
+
 export interface EvalResultRecord {
   id: string;
   run_id: string;
@@ -38,12 +59,21 @@ export interface EvalResultRecord {
   latency_ms: number;
   ttft_ms?: number | null;
   steps: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
   total_tokens: number;
+  estimated_cost_usd?: number;
   failure_category?: string | null;
   diagnosis: string;
+  prompt?: string;
   answer_preview: string;
+  full_answer?: string;
+  transcript?: Array<{ role: string; content: string; turn?: number }>;
+  tool_calls?: Array<Record<string, unknown>>;
+  retrieved_chunks?: Array<Record<string, unknown>>;
   scores: ScoreItem[];
   spans: SpanRecord[];
+  trials?: TrialRecord[];
 }
 
 export interface DimensionMetric {
@@ -71,6 +101,9 @@ export interface RunSummary {
   p95_latency_ms: number;
   avg_steps: number;
   avg_tokens: number;
+  total_tokens?: number;
+  total_cost_usd?: number;
+  avg_cost_usd?: number;
   failure_breakdown: Record<string, number>;
   dimension_metrics: DimensionMetric[];
   latency_split: LatencySplitItem[];
@@ -86,6 +119,7 @@ export interface EvalRunInfo {
   current_step: string;
   repeat_k: number;
   grader_mode: 'rules' | 'hybrid';
+  judge_template_ids?: string[];
   baseline_run_id?: string | null;
   label: string;
   summary: RunSummary;
@@ -146,6 +180,18 @@ export interface DatasetInfo {
   cases: EvalCase[];
 }
 
+export interface RunStatusResponse {
+  id: string;
+  seq: number;
+  agent_id: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  progress: number;
+  current_step: string;
+  label: string;
+  summary: RunSummary;
+  finished_at?: string | null;
+}
+
 export interface RunDiffItem {
   case_id: string;
   case_title: string;
@@ -155,6 +201,11 @@ export interface RunDiffItem {
   delta: 'fixed' | 'regression' | 'stable_pass' | 'still_fail' | 'new';
   latency_delta_ms: number;
   tokens_delta: number;
+  cost_delta_usd?: number;
+  baseline_answer?: string;
+  current_answer?: string;
+  baseline_diagnosis?: string;
+  current_diagnosis?: string;
 }
 
 export interface RunDiffResponse {
@@ -162,6 +213,7 @@ export interface RunDiffResponse {
   current_run_id: string;
   pass_rate_delta: number;
   avg_latency_delta_ms: number;
+  total_cost_delta_usd?: number;
   fixed_count: number;
   regression_count: number;
   items: RunDiffItem[];
@@ -194,4 +246,90 @@ export interface AgentTestResponse {
   auth_configured?: boolean;
   auth_ok?: boolean;
   error?: string;
+}
+
+export type JudgeScoreType = 'binary' | 'numeric_1_5';
+
+export interface JudgeTemplateInfo {
+  id: string;
+  name: string;
+  description: string;
+  score_type: JudgeScoreType;
+  pass_threshold: number;
+  system_prompt: string;
+  model: string;
+  is_builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AnnotationVerdict = 'pass' | 'fail' | 'unsure';
+
+export interface AnnotationInfo {
+  id: string;
+  result_id: string;
+  run_id: string;
+  case_id: string;
+  verdict: AnnotationVerdict;
+  score?: number | null;
+  labels: string[];
+  comment: string;
+  reviewer: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AnnotationQueueItem {
+  result_id: string;
+  run_id: string;
+  agent_id: string;
+  dataset_id: string;
+  case_id: string;
+  case_title: string;
+  dimension: string;
+  auto_passed: boolean;
+  hard_gate_passed: boolean;
+  latency_ms: number;
+  total_tokens: number;
+  failure_category?: string | null;
+  diagnosis: string;
+  prompt: string;
+  full_answer: string;
+  scores: ScoreItem[];
+  annotation?: AnnotationInfo | null;
+  disagreed: boolean;
+}
+
+export interface AnnotationAlignmentSummary {
+  total_items: number;
+  reviewed_count: number;
+  unreviewed_count: number;
+  agreed_count: number;
+  disagreed_count: number;
+  false_positive_count: number;
+  false_negative_count: number;
+  agreement_rate?: number | null;
+}
+
+export interface AnnotationQueueResponse {
+  summary: AnnotationAlignmentSummary;
+  items: AnnotationQueueItem[];
+}
+
+export interface IngestedTraceInfo {
+  trace_id: string;
+  service_name: string;
+  agent_id?: string | null;
+  run_id?: string | null;
+  case_id?: string | null;
+  session_id?: string | null;
+  user_id?: string | null;
+  root_span_name: string;
+  status: 'ok' | 'error';
+  total_duration_ms: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  spans: SpanRecord[];
+  resource_attributes: Record<string, unknown>;
+  created_at: string;
 }

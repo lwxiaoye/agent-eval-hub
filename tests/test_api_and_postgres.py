@@ -135,7 +135,319 @@ def test_full_platform_workflow(tmp_path: Path):
         assert diag.status_code == 200
         assert len(diag.json()["recommendations"]) >= 1
 
-        # 9. Root serves Atelier Web UI
+        # 9. Lightweight status, SSE events, Markdown/CSV reports, and rich Diff answers
+        st = client.get(f"/api/runs/{r2_id}/status")
+        assert st.status_code == 200
+        assert st.json()["status"] == "completed"
+        assert "results" not in st.json()
+
+        ev = client.get(f"/api/runs/{r2_id}/events")
+        assert ev.status_code == 200
+        assert "data:" in ev.text and '"completed"' in ev.text
+
+        md_rep = client.get(f"/api/runs/{r2_id}/report?format=markdown")
+        assert md_rep.status_code == 200
+        assert "# 评测报告" in md_rep.text
+
+        csv_rep = client.get(f"/api/runs/{r2_id}/report?format=csv")
+        assert csv_rep.status_code == 200
+        assert "case_id,case_title" in csv_rep.text
+
+        # Verify repeat_k=2 preserved all trials and full answer snapshots
+        r1_detail = client.get(f"/api/runs/{r1_data['id']}").json()
+        assert len(r1_detail["results"][0]["trials"]) == 2
+        assert r1_detail["results"][0]["prompt"] != ""
+        assert r1_detail["results"][0]["full_answer"] != ""
+
+        # Verify Diff includes baseline & current answer/diagnosis
+        diff_item = diff.json()["items"][0]
+        assert "baseline_answer" in diff_item and diff_item["baseline_answer"] != ""
+        assert "current_answer" in diff_item and diff_item["current_answer"] != ""
+
+        # 10. Restricted python_plugin path is blocked by default
+        plugin_agent = client.post(
+            "/api/agents",
+            json={
+                "name": "Untrusted Plugin Agent",
+                "protocol": "python_plugin",
+                "endpoint": "plugin://local",
+                "config": {"plugin_path": "/etc/passwd"},
+            },
+        ).json()
+        test_res = client.post(f"/api/agents/{plugin_agent['id']}/test").json()
+        assert test_res["ok"] is False
+        assert "restricted" in test_res["error"].lower()
+
+        # 11. Root serves Atelier Web UI
         ui = client.get("/")
         assert ui.status_code == 200
         assert "评测中台" in ui.text
+
+
+def test_flaky_repeat_k_preserves_failure_and_orphan_recovery(tmp_path: Path):
+    from eval_hub.adapters import BaseTargetAdapter
+    from eval_hub.schemas import AgentTarget, EvalCase, TargetOutput
+
+    class FlakyAdapter(BaseTargetAdapter):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
+            self.calls += 1
+            if self.calls == 1:
+                return TargetOutput(answer="wrong answer without anchor", latency_ms=120.0)
+            return TargetOutput(answer="contains expected 3 days anchor", latency_ms=110.0)
+
+    db_url = f"sqlite:///{tmp_path / 'flaky.sqlite3'}"
+    app = create_app(Settings(database_url=db_url, admin_token=""))
+    app.state.registry.register("demo_mock", FlakyAdapter())
+
+    with TestClient(app) as client:
+        ag = client.post(
+            "/api/agents",
+            json={"name": "Flaky Agent", "protocol": "demo_mock", "endpoint": "http://local"},
+        ).json()
+
+        ds = client.post(
+            "/api/datasets/import-raw",
+            json={
+                "name": "Flaky Suite",
+                "filename": "flaky.json",
+                "content": '[{"id":"F01","prompt":"Refund time?","expected_anchors":["3 days"]}]',
+            },
+        ).json()
+
+        run = client.post(
+            "/api/runs?sync=true",
+            json={"agent_id": ag["id"], "dataset_ids": [ds["id"]], "repeat_k": 2},
+        ).json()
+        res = run["results"][0]
+        assert res["passed"] is False
+        assert res["pass_at_k"] == 1.0
+        assert res["pass_pow_k"] == 0.0
+        assert len(res["trials"]) == 2
+        assert res["trials"][0]["passed"] is False
+        assert res["trials"][1]["passed"] is True
+        # Primary surfaced answer must be trial #1 (the failing one), not masked by trial #2
+        assert "wrong answer" in res["full_answer"]
+
+        # Orphan run recovery
+        stuck = app.state.repo.create_run(agent_id=ag["id"], dataset_ids=[ds["id"]], status="running")
+        recovered = app.state.repo.recover_orphaned_runs()
+        assert recovered >= 1
+        assert app.state.repo.get_run_status(stuck.id).status == "failed"
+
+
+def test_custom_judges_and_human_annotation_queue(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        # 1. Built-in Judge templates are seeded
+        judges = client.get("/api/judges").json()["items"]
+        assert len(judges) >= 3
+        builtin_ids = {j["id"] for j in judges}
+        assert "judge-faithfulness" in builtin_ids
+        assert "judge-helpfulness-5" in builtin_ids
+
+        # Built-in template cannot be deleted
+        del_builtin = client.delete("/api/judges/judge-faithfulness")
+        assert del_builtin.status_code == 400
+
+        # 2. Create & update a custom numeric_1_5 Judge template
+        created = client.post(
+            "/api/judges",
+            json={
+                "name": "客服礼貌与准确度 5 分裁决",
+                "description": "核验语气礼貌与关键政策准确性",
+                "score_type": "numeric_1_5",
+                "pass_threshold": 4.0,
+                "system_prompt": "Grade {{prompt}} vs {{answer}} against {{expected}}. Return JSON.",
+            },
+        )
+        assert created.status_code == 200
+        custom_judge_id = created.json()["id"]
+
+        patched = client.patch(f"/api/judges/{custom_judge_id}", json={"pass_threshold": 3.5})
+        assert patched.status_code == 200
+        assert patched.json()["pass_threshold"] == 3.5
+
+        # 3. Run hybrid evaluation with custom & built-in Judge templates
+        run = client.post(
+            "/api/runs?sync=true",
+            json={
+                "agent_id": "rag-enterprise",
+                "dataset_ids": ["sys-rag-core"],
+                "repeat_k": 1,
+                "grader_mode": "hybrid",
+                "judge_template_ids": [custom_judge_id, "judge-faithfulness"],
+            },
+        )
+        assert run.status_code == 200
+        r_data = run.json()
+        assert r_data["judge_template_ids"] == [custom_judge_id, "judge-faithfulness"]
+        score_names = {s["name"] for s in r_data["results"][0]["scores"]}
+        assert f"judge:{custom_judge_id}" in score_names
+        assert "judge:judge-faithfulness" in score_names
+
+        # 4. Human Annotation Queue + Agreement Rate + Disagreement filter
+        q1 = client.get(f"/api/annotations/queue?run_id={r_data['id']}").json()
+        assert q1["summary"]["total_items"] >= 2
+        assert q1["summary"]["unreviewed_count"] == q1["summary"]["total_items"]
+
+        res_a = q1["items"][0]
+        res_b = q1["items"][1]
+
+        # Annotate res_a to AGREE with auto_passed
+        ann_a = client.post(
+            f"/api/results/{res_a['result_id']}/annotate",
+            json={
+                "verdict": "pass" if res_a["auto_passed"] else "fail",
+                "labels": ["优质回答"],
+                "comment": "确认无误",
+                "reviewer": "alice",
+            },
+        )
+        assert ann_a.status_code == 200
+
+        # Annotate res_b to DISAGREE with auto_passed
+        ann_b = client.post(
+            f"/api/results/{res_b['result_id']}/annotate",
+            json={
+                "verdict": "fail" if res_b["auto_passed"] else "pass",
+                "labels": ["Judge 误判"],
+                "comment": "存在细节遗漏，人工改判",
+                "reviewer": "bob",
+            },
+        )
+        assert ann_b.status_code == 200
+
+        q_dis = client.get(f"/api/annotations/queue?run_id={r_data['id']}&status=disagreed").json()
+        assert q_dis["summary"]["reviewed_count"] == 2
+        assert q_dis["summary"]["agreed_count"] == 1
+        assert q_dis["summary"]["disagreed_count"] == 1
+        assert q_dis["summary"]["agreement_rate"] == 50.0
+        assert len(q_dis["items"]) == 1
+        assert q_dis["items"][0]["result_id"] == res_b["result_id"]
+
+        # 5. Promote reviewed bad case into a new regression dataset
+        promoted = client.post(
+            f"/api/results/{res_b['result_id']}/promote-to-dataset",
+            json={
+                "new_dataset_name": "人工复核回归集-测试",
+                "expected_summary": "必须准确列出所有条款",
+                "expected_anchors": ["条款"],
+                "hard_gate": True,
+            },
+        )
+        assert promoted.status_code == 200
+        p_ds = promoted.json()
+        assert p_ds["name"] == "人工复核回归集-测试"
+        assert p_ds["case_count"] == 1
+        assert p_ds["cases"][0]["hard_gate"] is True
+
+        # 6. Delete custom Judge template
+        del_custom = client.delete(f"/api/judges/{custom_judge_id}")
+        assert del_custom.status_code == 200
+
+
+def test_cost_tracking_otlp_ingestion_and_multi_turn(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        # 1. Pricing table endpoint
+        pricing = client.get("/api/pricing")
+        assert pricing.status_code == 200
+        assert "gpt-4o" in pricing.json()["models"]
+
+        # 2. Built-in multi-turn benchmark suite is seeded
+        mt_ds = client.get("/api/datasets/sys-multi-turn")
+        assert mt_ds.status_code == 200
+        mt_cases = mt_ds.json()["cases"]
+        assert len(mt_cases) >= 3
+        assert len(mt_cases[0]["turns"]) >= 2
+
+        # 3. Run multi-turn evaluation & verify transcript, nested spans, and USD cost
+        run = client.post(
+            "/api/runs?sync=true",
+            json={
+                "agent_id": "rag-enterprise",
+                "dataset_ids": ["sys-multi-turn"],
+                "repeat_k": 1,
+                "grader_mode": "rules",
+            },
+        )
+        assert run.status_code == 200
+        r_data = run.json()
+        assert r_data["summary"]["total_cost_usd"] > 0
+        mt01 = next(r for r in r_data["results"] if r["case_id"] == "MT01")
+        assert len(mt01["transcript"]) == 4  # 2 user turns + 2 assistant replies
+        assert mt01["estimated_cost_usd"] > 0
+        assert any(sp.get("parent_id") for sp in mt01["spans"])
+
+        # 4. Ingest standard OTLP/HTTP JSON nested trace & auto-enrich eval result
+        otlp_payload = {
+            "resourceSpans": [
+                {
+                    "resource": {
+                        "attributes": [
+                            {"key": "service.name", "value": {"stringValue": "prod-rag-agent"}},
+                            {"key": "session.id", "value": {"stringValue": "sess-9981"}},
+                            {"key": "eval.run_id", "value": {"stringValue": r_data["id"]}},
+                            {"key": "eval.case_id", "value": {"stringValue": "MT01"}},
+                        ]
+                    },
+                    "scopeSpans": [
+                        {
+                            "scope": {"name": "opentelemetry.instrumentation.openai"},
+                            "spans": [
+                                {
+                                    "traceId": "trace-otlp-001",
+                                    "spanId": "sp-root",
+                                    "parentSpanId": "",
+                                    "name": "agent.workflow",
+                                    "startTimeUnixNano": "1700000000000000000",
+                                    "endTimeUnixNano": "1700000000850000000",
+                                    "status": {"code": "OK"},
+                                },
+                                {
+                                    "traceId": "trace-otlp-001",
+                                    "spanId": "sp-kb",
+                                    "parentSpanId": "sp-root",
+                                    "name": "vector.hybrid_search",
+                                    "startTimeUnixNano": "1700000000050000000",
+                                    "endTimeUnixNano": "1700000000250000000",
+                                    "status": {"code": "OK"},
+                                },
+                                {
+                                    "traceId": "trace-otlp-001",
+                                    "spanId": "sp-llm",
+                                    "parentSpanId": "sp-root",
+                                    "name": "openai.chat",
+                                    "startTimeUnixNano": "1700000000260000000",
+                                    "endTimeUnixNano": "1700000000820000000",
+                                    "status": {"code": "OK"},
+                                    "attributes": [
+                                        {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-4o"}},
+                                        {"key": "gen_ai.usage.input_tokens", "value": {"intValue": 1000}},
+                                        {"key": "gen_ai.usage.output_tokens", "value": {"intValue": 500}},
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        ing = client.post("/api/otel/v1/traces", json=otlp_payload)
+        assert ing.status_code == 200
+        assert ing.json()["traces_ingested"] == 1
+        assert ing.json()["spans_ingested"] == 3
+        assert ing.json()["eval_results_enriched"] == 1
+
+        # Verify ingested trace appears in /api/otel/traces with accurate gpt-4o cost ($0.0025 + $0.005 = $0.0075)
+        traces = client.get("/api/otel/traces?session_id=sess-9981").json()["items"]
+        assert len(traces) == 1
+        assert traces[0]["service_name"] == "prod-rag-agent"
+        assert traces[0]["total_tokens"] == 1500
+        assert abs(traces[0]["estimated_cost_usd"] - 0.0075) < 1e-6
+
+        # Verify MT01 result spans were auto-enriched with the real OTLP nested spans
+        refreshed = client.get(f"/api/runs/{r_data['id']}").json()
+        mt01_after = next(r for r in refreshed["results"] if r["case_id"] == "MT01")
+        assert {sp["name"] for sp in mt01_after["spans"]} == {"agent.workflow", "vector.hybrid_search", "openai.chat"}

@@ -11,28 +11,44 @@ from sqlalchemy import func, select
 
 from .db import (
     AgentTargetRow,
+    AnnotationRow,
     Database,
     DatasetBindingRow,
     DatasetRow,
     EvalCaseRow,
     EvalResultRow,
     EvalRunRow,
+    IngestedTraceRow,
+    JudgeTemplateRow,
 )
+from .pricing import estimate_cost_usd
 from .schemas import (
     AgentTarget,
     AgentTargetCreate,
     AgentTargetUpdate,
+    AnnotationAlignmentSummary,
+    AnnotationCreate,
+    AnnotationInfo,
+    AnnotationQueueItem,
+    AnnotationQueueResponse,
     DatasetCreate,
     DatasetInfo,
     EvalCase,
     EvalCaseInput,
     EvalResultRecord,
     EvalRunInfo,
+    IngestedTraceInfo,
+    JudgeTemplateCreate,
+    JudgeTemplateInfo,
+    JudgeTemplateUpdate,
+    PromoteToDatasetRequest,
     RunDiffItem,
     RunDiffResponse,
+    RunStatusResponse,
     RunSummary,
     ScoreItem,
     SpanRecord,
+    TrialRecord,
 )
 
 
@@ -183,16 +199,25 @@ class EvalRepository:
                 bound_map.setdefault(b.dataset_id, []).append(b.agent_id)
 
             case_map: dict[str, list[EvalCase]] = {}
-            all_cases = s.scalars(select(EvalCaseRow).order_by(EvalCaseRow.sort_order.asc(), EvalCaseRow.id.asc())).all()
-            for c in all_cases:
-                case_map.setdefault(c.dataset_id, []).append(self._to_case(c))
+            case_counts: dict[str, int] = {}
+            if include_cases:
+                all_cases = s.scalars(select(EvalCaseRow).order_by(EvalCaseRow.sort_order.asc(), EvalCaseRow.id.asc())).all()
+                for c in all_cases:
+                    case_map.setdefault(c.dataset_id, []).append(self._to_case(c))
+            else:
+                count_rows = s.execute(
+                    select(EvalCaseRow.dataset_id, func.count(EvalCaseRow.id)).group_by(EvalCaseRow.dataset_id)
+                ).all()
+                for ds_id, cnt in count_rows:
+                    case_counts[str(ds_id)] = int(cnt)
 
             out: list[DatasetInfo] = []
             for r in rows:
                 bound_agents = bound_map.get(r.id, [])
                 if agent_id and agent_id not in bound_agents:
                     continue
-                cases = case_map.get(r.id, [])
+                cases = case_map.get(r.id, []) if include_cases else []
+                case_count = len(cases) if include_cases else case_counts.get(r.id, 0)
                 out.append(
                     DatasetInfo(
                         id=r.id,
@@ -201,11 +226,11 @@ class EvalRepository:
                         origin=r.origin,
                         tags=list(r.tags or []),
                         bound_agent_ids=bound_agents,
-                        case_count=len(cases),
+                        case_count=case_count,
                         version=r.version,
                         created_at=r.created_at,
                         updated_at=r.updated_at,
-                        cases=cases if include_cases else [],
+                        cases=cases,
                     )
                 )
             return out
@@ -272,6 +297,7 @@ class EvalRepository:
                             dimension=c.dimension or "general",
                             actor=c.actor or "user",
                             prompt=c.prompt.strip(),
+                            turns=list(c.turns or []),
                             expected_summary=c.expected_summary.strip(),
                             gate_label=c.gate_label or "Anchor Match",
                             hard_gate=bool(c.hard_gate),
@@ -324,6 +350,7 @@ class EvalRepository:
                 dimension=c.dimension,
                 actor=c.actor,
                 prompt=c.prompt,
+                turns=list(c.turns or []),
                 expected_summary=c.expected_summary,
                 gate_label=c.gate_label,
                 hard_gate=c.hard_gate,
@@ -429,6 +456,7 @@ class EvalRepository:
                     dimension=str(item.get("dimension") or item.get("scope") or "custom"),
                     actor=str(item.get("actor") or "user"),
                     prompt=prompt,
+                    turns=list(item.get("turns") or []),
                     expected_summary=str(item.get("expected_summary") or item.get("expected") or "Imported rule"),
                     gate_label=str(item.get("gate_label") or item.get("gate") or "Anchor Match"),
                     hard_gate=bool(item.get("hard_gate", False)),
@@ -450,6 +478,7 @@ class EvalRepository:
         dataset_ids: list[str],
         repeat_k: int = 1,
         grader_mode: str = "rules",
+        judge_template_ids: list[str] | None = None,
         baseline_run_id: str | None = None,
         label: str = "",
         status: str = "queued",
@@ -475,6 +504,7 @@ class EvalRepository:
                 current_step="Queued",
                 repeat_k=repeat_k,
                 grader_mode=grader_mode,
+                judge_template_ids=list(judge_template_ids or []),
                 baseline_run_id=baseline_run_id,
                 label=label or f"Run #{seq:02d}",
                 summary=RunSummary().model_dump(),
@@ -511,8 +541,39 @@ class EvalRepository:
                 row.finished_at = _utc_now()
             s.commit()
 
+    def recover_orphaned_runs(self) -> int:
+        """Mark stale queued/running runs as failed after an unexpected server restart."""
+        with self.db.session() as s:
+            rows = s.scalars(select(EvalRunRow).where(EvalRunRow.status.in_(["queued", "running"]))).all()
+            now = _utc_now()
+            for row in rows:
+                row.status = "failed"
+                row.current_step = "Interrupted by server restart"
+                row.finished_at = now
+            if rows:
+                s.commit()
+            return len(rows)
+
+    def get_run_status(self, run_id: str) -> RunStatusResponse | None:
+        with self.db.session() as s:
+            row = s.get(EvalRunRow, run_id)
+            if row is None:
+                return None
+            return RunStatusResponse(
+                id=row.id,
+                seq=int(row.seq),
+                agent_id=row.agent_id,
+                status=row.status,
+                progress=float(row.progress),
+                current_step=row.current_step,
+                label=row.label,
+                summary=RunSummary(**(row.summary or {})),
+                finished_at=row.finished_at,
+            )
+
     def add_result(self, result: EvalResultRecord) -> None:
         with self.db.session() as s:
+            full_ans = result.full_answer or result.answer_preview
             s.add(
                 EvalResultRow(
                     id=result.id,
@@ -528,12 +589,21 @@ class EvalRepository:
                     latency_ms=result.latency_ms,
                     ttft_ms=result.ttft_ms,
                     steps=result.steps,
+                    prompt_tokens=result.prompt_tokens,
+                    completion_tokens=result.completion_tokens,
                     total_tokens=result.total_tokens,
+                    estimated_cost_usd=result.estimated_cost_usd,
                     failure_category=result.failure_category,
                     diagnosis=result.diagnosis,
+                    prompt=result.prompt,
                     answer_preview=result.answer_preview[:1000],
+                    full_answer=full_ans,
+                    transcript=list(result.transcript),
+                    tool_calls=list(result.tool_calls),
+                    retrieved_chunks=list(result.retrieved_chunks),
                     scores=[sc.model_dump() for sc in result.scores],
                     spans=[sp.model_dump() for sp in result.spans],
+                    trials=[tr.model_dump() for tr in result.trials],
                 )
             )
             s.commit()
@@ -573,11 +643,13 @@ class EvalRepository:
                 delta = "new"
                 lat_d = 0.0
                 tok_d = 0
+                cost_d = 0.0
                 base_ok = None
             else:
                 base_ok = b.passed
                 lat_d = round(r.latency_ms - b.latency_ms, 1)
                 tok_d = r.total_tokens - b.total_tokens
+                cost_d = round(r.estimated_cost_usd - b.estimated_cost_usd, 6)
                 if (not b.passed) and r.passed:
                     delta = "fixed"
                     fixed += 1
@@ -598,6 +670,11 @@ class EvalRepository:
                     delta=delta,
                     latency_delta_ms=lat_d,
                     tokens_delta=tok_d,
+                    cost_delta_usd=cost_d,
+                    baseline_answer=(b.full_answer or b.answer_preview) if b else "",
+                    current_answer=r.full_answer or r.answer_preview,
+                    baseline_diagnosis=b.diagnosis if b else "",
+                    current_diagnosis=r.diagnosis,
                 )
             )
         return RunDiffResponse(
@@ -605,6 +682,7 @@ class EvalRepository:
             current_run_id=current_run_id,
             pass_rate_delta=round(cur.summary.pass_rate - base.summary.pass_rate, 1),
             avg_latency_delta_ms=round(cur.summary.avg_latency_ms - base.summary.avg_latency_ms, 1),
+            total_cost_delta_usd=round(cur.summary.total_cost_usd - base.summary.total_cost_usd, 6),
             fixed_count=fixed,
             regression_count=regressed,
             items=items,
@@ -646,6 +724,542 @@ class EvalRepository:
             )
         return {"resourceSpans": resource_spans}
 
+    # ------------------------- Judge Templates -------------------------
+    def list_judge_templates(self) -> list[JudgeTemplateInfo]:
+        with self.db.session() as s:
+            rows = s.scalars(
+                select(JudgeTemplateRow).order_by(JudgeTemplateRow.is_builtin.desc(), JudgeTemplateRow.created_at.desc())
+            ).all()
+            return [self._to_judge_template(r) for r in rows]
+
+    def get_judge_template(self, template_id: str) -> JudgeTemplateInfo | None:
+        with self.db.session() as s:
+            row = s.get(JudgeTemplateRow, template_id)
+            return self._to_judge_template(row) if row else None
+
+    def create_judge_template(self, payload: JudgeTemplateCreate) -> JudgeTemplateInfo:
+        tid = (payload.id or _short_id("judge")).strip()
+        now = _utc_now()
+        with self.db.session() as s:
+            row = s.get(JudgeTemplateRow, tid)
+            if row is None:
+                row = JudgeTemplateRow(
+                    id=tid,
+                    name=payload.name.strip(),
+                    description=payload.description.strip(),
+                    score_type=payload.score_type,
+                    pass_threshold=float(payload.pass_threshold),
+                    system_prompt=payload.system_prompt.strip(),
+                    model=payload.model.strip(),
+                    is_builtin=bool(payload.is_builtin),
+                    created_at=now,
+                    updated_at=now,
+                )
+                s.add(row)
+            else:
+                row.name = payload.name.strip()
+                row.description = payload.description.strip()
+                row.score_type = payload.score_type
+                row.pass_threshold = float(payload.pass_threshold)
+                row.system_prompt = payload.system_prompt.strip()
+                row.model = payload.model.strip()
+                row.updated_at = now
+            s.commit()
+            s.refresh(row)
+            return self._to_judge_template(row)
+
+    def update_judge_template(self, template_id: str, payload: JudgeTemplateUpdate) -> JudgeTemplateInfo | None:
+        with self.db.session() as s:
+            row = s.get(JudgeTemplateRow, template_id)
+            if row is None:
+                return None
+            if payload.name is not None:
+                row.name = payload.name.strip()
+            if payload.description is not None:
+                row.description = payload.description.strip()
+            if payload.score_type is not None:
+                row.score_type = payload.score_type
+            if payload.pass_threshold is not None:
+                row.pass_threshold = float(payload.pass_threshold)
+            if payload.system_prompt is not None:
+                row.system_prompt = payload.system_prompt.strip()
+            if payload.model is not None:
+                row.model = payload.model.strip()
+            row.updated_at = _utc_now()
+            s.commit()
+            s.refresh(row)
+            return self._to_judge_template(row)
+
+    def delete_judge_template(self, template_id: str) -> bool:
+        with self.db.session() as s:
+            row = s.get(JudgeTemplateRow, template_id)
+            if row is None or row.is_builtin:
+                return False
+            s.delete(row)
+            s.commit()
+            return True
+
+    # ------------------------- Human Annotations & Review Queue -------------------------
+    def upsert_annotation(self, result_id: str, payload: AnnotationCreate) -> AnnotationInfo | None:
+        with self.db.session() as s:
+            res = s.get(EvalResultRow, result_id)
+            if res is None:
+                return None
+            existing = s.scalar(select(AnnotationRow).where(AnnotationRow.result_id == result_id))
+            now = _utc_now()
+            clean_labels = [str(lb).strip() for lb in payload.labels if str(lb).strip()]
+            if existing is None:
+                row = AnnotationRow(
+                    id=_short_id("ann"),
+                    result_id=result_id,
+                    run_id=res.run_id,
+                    case_id=res.case_id,
+                    verdict=payload.verdict,
+                    score=payload.score,
+                    labels=clean_labels,
+                    comment=payload.comment.strip(),
+                    reviewer=(payload.reviewer or "reviewer").strip(),
+                    created_at=now,
+                    updated_at=now,
+                )
+                s.add(row)
+            else:
+                row = existing
+                row.verdict = payload.verdict
+                row.score = payload.score
+                row.labels = clean_labels
+                row.comment = payload.comment.strip()
+                row.reviewer = (payload.reviewer or "reviewer").strip()
+                row.updated_at = now
+            s.commit()
+            s.refresh(row)
+            return self._to_annotation(row)
+
+    def get_annotation_queue(
+        self,
+        *,
+        run_id: str | None = None,
+        agent_id: str | None = None,
+        status: str = "all",
+        limit: int = 80,
+    ) -> AnnotationQueueResponse:
+        with self.db.session() as s:
+            stmt = select(EvalResultRow, EvalRunRow.agent_id).join(EvalRunRow, EvalResultRow.run_id == EvalRunRow.id)
+            if run_id:
+                stmt = stmt.where(EvalResultRow.run_id == run_id)
+            if agent_id:
+                stmt = stmt.where(EvalRunRow.agent_id == agent_id)
+            stmt = stmt.order_by(EvalRunRow.created_at.desc(), EvalResultRow.passed.asc(), EvalResultRow.id.asc()).limit(limit)
+            rows = s.execute(stmt).all()
+
+            result_ids = [r.id for r, _ in rows]
+            ann_map: dict[str, AnnotationInfo] = {}
+            if result_ids:
+                anns = s.scalars(select(AnnotationRow).where(AnnotationRow.result_id.in_(result_ids))).all()
+                for a in anns:
+                    ann_map[a.result_id] = self._to_annotation(a)
+
+            all_items: list[AnnotationQueueItem] = []
+            reviewed = 0
+            agreed = 0
+            disagreed = 0
+            fp = 0
+            fn = 0
+
+            for res_row, ag_id in rows:
+                ann = ann_map.get(res_row.id)
+                is_disagreed = False
+                if ann is not None:
+                    reviewed += 1
+                    if ann.verdict in ("pass", "fail"):
+                        human_ok = ann.verdict == "pass"
+                        auto_ok = bool(res_row.passed)
+                        if human_ok == auto_ok:
+                            agreed += 1
+                        else:
+                            disagreed += 1
+                            is_disagreed = True
+                            if auto_ok and not human_ok:
+                                fp += 1
+                            elif (not auto_ok) and human_ok:
+                                fn += 1
+
+                all_items.append(
+                    AnnotationQueueItem(
+                        result_id=res_row.id,
+                        run_id=res_row.run_id,
+                        agent_id=ag_id,
+                        dataset_id=res_row.dataset_id,
+                        case_id=res_row.case_id,
+                        case_title=res_row.case_title,
+                        dimension=res_row.dimension,
+                        auto_passed=bool(res_row.passed),
+                        hard_gate_passed=bool(res_row.hard_gate_passed),
+                        latency_ms=float(res_row.latency_ms),
+                        total_tokens=int(res_row.total_tokens),
+                        failure_category=res_row.failure_category,
+                        diagnosis=res_row.diagnosis,
+                        prompt=res_row.prompt or "",
+                        full_answer=res_row.full_answer or res_row.answer_preview,
+                        scores=[ScoreItem(**sc) for sc in (res_row.scores or [])],
+                        annotation=ann,
+                        disagreed=is_disagreed,
+                    )
+                )
+
+            decided = agreed + disagreed
+            agreement_rate = round((agreed / decided) * 100.0, 1) if decided > 0 else None
+            summary = AnnotationAlignmentSummary(
+                total_items=len(all_items),
+                reviewed_count=reviewed,
+                unreviewed_count=len(all_items) - reviewed,
+                agreed_count=agreed,
+                disagreed_count=disagreed,
+                false_positive_count=fp,
+                false_negative_count=fn,
+                agreement_rate=agreement_rate,
+            )
+
+            if status == "unreviewed":
+                filtered = [x for x in all_items if x.annotation is None]
+            elif status == "reviewed":
+                filtered = [x for x in all_items if x.annotation is not None]
+            elif status == "disagreed":
+                filtered = [x for x in all_items if x.disagreed]
+            else:
+                filtered = all_items
+
+            return AnnotationQueueResponse(summary=summary, items=filtered)
+
+    def promote_result_to_dataset(self, result_id: str, payload: PromoteToDatasetRequest) -> DatasetInfo | None:
+        with self.db.session() as s:
+            res = s.get(EvalResultRow, result_id)
+            if res is None:
+                return None
+            run = s.get(EvalRunRow, res.run_id)
+            agent_id = run.agent_id if run else None
+            prompt_text = (res.prompt or res.case_title or "").strip()
+            if not prompt_text:
+                return None
+
+            assertions: dict[str, Any] = {}
+            if payload.expected_anchors:
+                assertions["expected_anchors"] = [a.strip() for a in payload.expected_anchors if a.strip()]
+
+            case_input = EvalCaseInput(
+                id=f"REG-{uuid.uuid4().hex[:5].upper()}",
+                title=f"[回归] {res.case_title[:48]}",
+                dimension=res.dimension or "regression",
+                actor="user",
+                prompt=prompt_text,
+                expected_summary=(payload.expected_summary or f"来自人工复核沉淀（原用例 {res.case_id}）").strip(),
+                gate_label="HARD: Regression" if payload.hard_gate else "Regression Check",
+                hard_gate=bool(payload.hard_gate),
+                assertions=assertions,
+                metadata={"source_result_id": res.id, "source_run_id": res.run_id, "source_case_id": res.case_id},
+            )
+
+            target_ds_id = (payload.dataset_id or "").strip()
+            if target_ds_id:
+                ds_row = s.get(DatasetRow, target_ds_id)
+                if ds_row is None or ds_row.origin == "system":
+                    return None
+                existing_count = s.scalar(select(func.count(EvalCaseRow.id)).where(EvalCaseRow.dataset_id == target_ds_id)) or 0
+                pk_id = f"{target_ds_id}:{case_input.id}"
+                s.add(
+                    EvalCaseRow(
+                        id=pk_id,
+                        dataset_id=target_ds_id,
+                        title=case_input.title,
+                        dimension=case_input.dimension,
+                        actor=case_input.actor,
+                        prompt=case_input.prompt,
+                        expected_summary=case_input.expected_summary,
+                        gate_label=case_input.gate_label,
+                        hard_gate=case_input.hard_gate,
+                        assertions=case_input.assertions,
+                        extra_metadata=case_input.metadata,
+                        sort_order=int(existing_count),
+                    )
+                )
+                ds_row.updated_at = _utc_now()
+                s.commit()
+                return self.get_dataset(target_ds_id)
+
+        ds_name = payload.new_dataset_name.strip() or f"人工复核回归集 · {res.case_id}"
+        return self.create_dataset(
+            DatasetCreate(
+                name=ds_name,
+                description="由人工标注复核队列一键沉淀的高价值回归评测集。",
+                origin="custom",
+                tags=["人工沉淀", "回归集"],
+                bound_agent_ids=[agent_id] if agent_id else [],
+                cases=[case_input],
+            )
+        )
+
+    # ------------------------- OTLP Trace Ingestion -------------------------
+    @staticmethod
+    def _parse_otel_attrs(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return dict(raw)
+        if not isinstance(raw, list):
+            return {}
+        out: dict[str, Any] = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            k = str(item.get("key") or "").strip()
+            if not k:
+                continue
+            val_obj = item.get("value")
+            if isinstance(val_obj, dict):
+                for vk in ("stringValue", "intValue", "doubleValue", "boolValue"):
+                    if vk in val_obj:
+                        out[k] = val_obj[vk]
+                        break
+            elif val_obj is not None:
+                out[k] = val_obj
+        return out
+
+    @staticmethod
+    def _infer_span_kind(name: str, attrs: dict[str, Any], status: str) -> str:
+        if status == "error":
+            return "err"
+        low = name.lower()
+        if any(k.startswith("gen_ai.") for k in attrs) or any(w in low for w in ("llm", "chat", "openai", "completion", "generate")):
+            return "llm"
+        if any(w in low for w in ("tool", "mcp", "function", "exec")):
+            return "tool"
+        if any(w in low for w in ("retriev", "vector", "kb", "search", "acl", "rerank", "rag")):
+            return "kb"
+        if any(w in low for w in ("mem", "cache", "history", "session")):
+            return "mem"
+        return "other"
+
+    def ingest_otlp_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Ingest standard OpenTelemetry OTLP/HTTP JSON traces and merge nested spans."""
+        resource_spans = payload.get("resourceSpans") or []
+        grouped: dict[str, dict[str, Any]] = {}
+        ingested_span_count = 0
+
+        for rs in resource_spans:
+            if not isinstance(rs, dict):
+                continue
+            res_attrs = self._parse_otel_attrs((rs.get("resource") or {}).get("attributes"))
+            service_name = str(res_attrs.get("service.name") or "unknown")
+            for ss in rs.get("scopeSpans") or []:
+                if not isinstance(ss, dict):
+                    continue
+                raw_spans = ss.get("spans") or []
+                for sp in raw_spans:
+                    if not isinstance(sp, dict):
+                        continue
+                    trace_id = str(sp.get("traceId") or uuid.uuid4().hex)
+                    span_id = str(sp.get("spanId") or uuid.uuid4().hex[:8])
+                    parent_id = str(sp.get("parentSpanId") or "").strip() or None
+                    name = str(sp.get("name") or "span")
+                    attrs = self._parse_otel_attrs(sp.get("attributes"))
+                    st_obj = sp.get("status") or {}
+                    st_code = str(st_obj.get("code") or "").upper()
+                    status = "error" if st_code in ("ERROR", "STATUS_CODE_ERROR", "2") else "ok"
+
+                    # Compute relative ms timings
+                    if "startTimeUnixNano" in sp and "endTimeUnixNano" in sp:
+                        start_ns = int(sp["startTimeUnixNano"])
+                        end_ns = int(sp["endTimeUnixNano"])
+                        dur_ms = max(0.0, round((end_ns - start_ns) / 1_000_000.0, 2))
+                        raw_start_ns: int | None = start_ns
+                        start_ms = 0.0
+                    else:
+                        raw_start_ns = None
+                        start_ms = float(sp.get("startTimeMs") or 0.0)
+                        dur_ms = float(sp.get("durationMs") or 0.0)
+
+                    kind = str(sp.get("kind") or "")
+                    if kind not in ("llm", "tool", "kb", "mem", "err", "other"):
+                        kind = self._infer_span_kind(name, attrs, status)
+
+                    bucket = grouped.setdefault(
+                        trace_id,
+                        {
+                            "service_name": service_name,
+                            "resource_attributes": res_attrs,
+                            "spans": [],
+                            "min_ns": None,
+                        },
+                    )
+                    if raw_start_ns is not None:
+                        if bucket["min_ns"] is None or raw_start_ns < bucket["min_ns"]:
+                            bucket["min_ns"] = raw_start_ns
+                    bucket["spans"].append(
+                        {
+                            "span_id": span_id,
+                            "parent_id": parent_id,
+                            "name": name,
+                            "kind": kind,
+                            "start_ms": start_ms,
+                            "raw_start_ns": raw_start_ns,
+                            "duration_ms": dur_ms,
+                            "status": status,
+                            "attributes": attrs,
+                        }
+                    )
+                    ingested_span_count += 1
+
+        enriched_results = 0
+        with self.db.session() as s:
+            for trace_id, b in grouped.items():
+                min_ns = b["min_ns"]
+                normalized_spans: list[SpanRecord] = []
+                total_p_tok = 0
+                total_c_tok = 0
+                total_tok = 0
+                detected_model = ""
+                has_err = False
+                root_name = ""
+                merged_attrs = dict(b["resource_attributes"])
+
+                for sp in b["spans"]:
+                    s_ms = (
+                        round((sp["raw_start_ns"] - min_ns) / 1_000_000.0, 2)
+                        if (sp["raw_start_ns"] is not None and min_ns is not None)
+                        else sp["start_ms"]
+                    )
+                    attrs = sp["attributes"]
+                    merged_attrs.update(attrs)
+                    if sp["status"] == "error":
+                        has_err = True
+                    if not root_name and not sp["parent_id"]:
+                        root_name = sp["name"]
+                    if attrs.get("gen_ai.request.model") and not detected_model:
+                        detected_model = str(attrs["gen_ai.request.model"])
+                    total_p_tok += int(attrs.get("gen_ai.usage.input_tokens") or attrs.get("llm.usage.prompt_tokens") or 0)
+                    total_c_tok += int(attrs.get("gen_ai.usage.output_tokens") or attrs.get("llm.usage.completion_tokens") or 0)
+                    total_tok += int(attrs.get("gen_ai.usage.total_tokens") or 0)
+
+                    normalized_spans.append(
+                        SpanRecord(
+                            span_id=sp["span_id"],
+                            parent_id=sp["parent_id"],
+                            name=sp["name"],
+                            kind=sp["kind"],
+                            start_ms=max(0.0, s_ms),
+                            duration_ms=max(0.0, sp["duration_ms"]),
+                            status=sp["status"],
+                            attributes=attrs,
+                        )
+                    )
+
+                if not root_name and normalized_spans:
+                    root_name = normalized_spans[0].name
+                final_tokens = total_tok or (total_p_tok + total_c_tok)
+                total_dur = max((sp.start_ms + sp.duration_ms for sp in normalized_spans), default=0.0)
+                est_cost = estimate_cost_usd(
+                    model=detected_model,
+                    prompt_tokens=total_p_tok,
+                    completion_tokens=total_c_tok,
+                    total_tokens=final_tokens,
+                )
+
+                run_id = str(merged_attrs.get("eval.run_id") or "").strip() or None
+                case_id = str(merged_attrs.get("eval.case_id") or "").strip() or None
+                agent_id = str(merged_attrs.get("eval.agent_id") or "").strip() or None
+                session_id = str(merged_attrs.get("session.id") or merged_attrs.get("langfuse.session.id") or "").strip() or None
+                user_id = str(merged_attrs.get("enduser.id") or merged_attrs.get("user.id") or "").strip() or None
+
+                existing = s.get(IngestedTraceRow, trace_id)
+                span_dicts = [sp.model_dump() for sp in normalized_spans]
+                if existing is None:
+                    s.add(
+                        IngestedTraceRow(
+                            trace_id=trace_id,
+                            service_name=b["service_name"],
+                            agent_id=agent_id,
+                            run_id=run_id,
+                            case_id=case_id,
+                            session_id=session_id,
+                            user_id=user_id,
+                            root_span_name=root_name,
+                            status="error" if has_err else "ok",
+                            total_duration_ms=round(total_dur, 2),
+                            total_tokens=final_tokens,
+                            estimated_cost_usd=est_cost,
+                            spans=span_dicts,
+                            resource_attributes=b["resource_attributes"],
+                            created_at=_utc_now(),
+                        )
+                    )
+                else:
+                    merged_by_id = {x["span_id"]: x for x in (existing.spans or [])}
+                    for sd in span_dicts:
+                        merged_by_id[sd["span_id"]] = sd
+                    existing.spans = list(merged_by_id.values())
+                    existing.total_duration_ms = max(existing.total_duration_ms, round(total_dur, 2))
+                    existing.total_tokens = max(existing.total_tokens, final_tokens)
+                    existing.estimated_cost_usd = max(existing.estimated_cost_usd, est_cost)
+                    if has_err:
+                        existing.status = "error"
+
+                # Auto-enrich matching EvalResultRow with real nested OTLP spans
+                if run_id and case_id:
+                    res_row = s.scalar(
+                        select(EvalResultRow).where(
+                            EvalResultRow.run_id == run_id,
+                            EvalResultRow.case_id == case_id,
+                        )
+                    )
+                    if res_row is not None:
+                        res_row.spans = span_dicts
+                        enriched_results += 1
+
+            s.commit()
+
+        return {
+            "accepted": True,
+            "traces_ingested": len(grouped),
+            "spans_ingested": ingested_span_count,
+            "eval_results_enriched": enriched_results,
+        }
+
+    def list_ingested_traces(
+        self,
+        *,
+        service_name: str | None = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        limit: int = 50,
+    ) -> list[IngestedTraceInfo]:
+        with self.db.session() as s:
+            stmt = select(IngestedTraceRow).order_by(IngestedTraceRow.created_at.desc()).limit(limit)
+            if service_name:
+                stmt = stmt.where(IngestedTraceRow.service_name == service_name)
+            if session_id:
+                stmt = stmt.where(IngestedTraceRow.session_id == session_id)
+            if run_id:
+                stmt = stmt.where(IngestedTraceRow.run_id == run_id)
+            rows = s.scalars(stmt).all()
+            return [
+                IngestedTraceInfo(
+                    trace_id=r.trace_id,
+                    service_name=r.service_name,
+                    agent_id=r.agent_id,
+                    run_id=r.run_id,
+                    case_id=r.case_id,
+                    session_id=r.session_id,
+                    user_id=r.user_id,
+                    root_span_name=r.root_span_name,
+                    status=r.status,
+                    total_duration_ms=float(r.total_duration_ms),
+                    total_tokens=int(r.total_tokens),
+                    estimated_cost_usd=float(r.estimated_cost_usd),
+                    spans=[SpanRecord(**sp) for sp in (r.spans or [])],
+                    resource_attributes=dict(r.resource_attributes or {}),
+                    created_at=r.created_at,
+                )
+                for r in rows
+            ]
+
     # ------------------------- Row Mappers -------------------------
     @staticmethod
     def _to_agent(r: AgentTargetRow) -> AgentTarget:
@@ -671,6 +1285,7 @@ class EvalRepository:
             dimension=c.dimension,
             actor=c.actor,
             prompt=c.prompt,
+            turns=list(c.turns or []),
             expected_summary=c.expected_summary,
             gate_label=c.gate_label,
             hard_gate=bool(c.hard_gate),
@@ -694,12 +1309,52 @@ class EvalRepository:
             latency_ms=float(r.latency_ms),
             ttft_ms=r.ttft_ms,
             steps=int(r.steps),
+            prompt_tokens=int(r.prompt_tokens or 0),
+            completion_tokens=int(r.completion_tokens or 0),
             total_tokens=int(r.total_tokens),
+            estimated_cost_usd=float(r.estimated_cost_usd or 0.0),
             failure_category=r.failure_category,
             diagnosis=r.diagnosis,
+            prompt=r.prompt or "",
             answer_preview=r.answer_preview,
+            full_answer=r.full_answer or r.answer_preview,
+            transcript=list(r.transcript or []),
+            tool_calls=list(r.tool_calls or []),
+            retrieved_chunks=list(r.retrieved_chunks or []),
             scores=[ScoreItem(**s) for s in (r.scores or [])],
             spans=[SpanRecord(**sp) for sp in (r.spans or [])],
+            trials=[TrialRecord(**t) for t in (r.trials or [])],
+        )
+
+    @staticmethod
+    def _to_judge_template(r: JudgeTemplateRow) -> JudgeTemplateInfo:
+        return JudgeTemplateInfo(
+            id=r.id,
+            name=r.name,
+            description=r.description,
+            score_type=r.score_type,
+            pass_threshold=float(r.pass_threshold),
+            system_prompt=r.system_prompt,
+            model=r.model,
+            is_builtin=bool(r.is_builtin),
+            created_at=r.created_at,
+            updated_at=r.updated_at,
+        )
+
+    @staticmethod
+    def _to_annotation(r: AnnotationRow) -> AnnotationInfo:
+        return AnnotationInfo(
+            id=r.id,
+            result_id=r.result_id,
+            run_id=r.run_id,
+            case_id=r.case_id,
+            verdict=r.verdict,
+            score=r.score,
+            labels=list(r.labels or []),
+            comment=r.comment,
+            reviewer=r.reviewer,
+            created_at=r.created_at,
+            updated_at=r.updated_at,
         )
 
     @staticmethod
@@ -714,6 +1369,7 @@ class EvalRepository:
             current_step=r.current_step,
             repeat_k=int(r.repeat_k),
             grader_mode=r.grader_mode,
+            judge_template_ids=list(r.judge_template_ids or []),
             baseline_run_id=r.baseline_run_id,
             label=r.label,
             summary=RunSummary(**(r.summary or {})),

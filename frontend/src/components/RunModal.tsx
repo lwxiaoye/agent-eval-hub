@@ -1,18 +1,25 @@
 import { useState } from 'react';
 import { PROTO_LABELS, tr } from '../i18n';
-import type { AgentItem, DatasetInfo, LangMode } from '../types';
+import type { AgentItem, DatasetInfo, JudgeTemplateInfo, LangMode } from '../types';
 import { CheckSvg } from './Icons';
 
 interface RunModalProps {
   lang: LangMode;
   agents: AgentItem[];
   datasets: DatasetInfo[];
+  judges: JudgeTemplateInfo[];
   initialAgentId: string;
   onClose: () => void;
-  onLaunch: (agentId: string, datasetIds: string[], repeatK: number, grader: 'rules' | 'hybrid') => void;
+  onLaunch: (
+    agentId: string,
+    datasetIds: string[],
+    repeatK: number,
+    grader: 'rules' | 'hybrid',
+    judgeTemplateIds: string[],
+  ) => void;
 }
 
-export function RunModal({ lang, agents, datasets, initialAgentId, onClose, onLaunch }: RunModalProps) {
+export function RunModal({ lang, agents, datasets, judges, initialAgentId, onClose, onLaunch }: RunModalProps) {
   const [targetId, setTargetId] = useState(initialAgentId || agents[0]?.id || '');
   const [suiteFilter, setSuiteFilter] = useState<'all' | 'system' | 'custom'>('all');
   const [selected, setSelected] = useState<string[]>(() => {
@@ -21,6 +28,7 @@ export function RunModal({ lang, agents, datasets, initialAgentId, onClose, onLa
   });
   const [repeatK, setRepeatK] = useState(1);
   const [grader, setGrader] = useState<'rules' | 'hybrid'>('rules');
+  const [selectedJudges, setSelectedJudges] = useState<string[]>(() => (judges[0] ? [judges[0].id] : []));
 
   const target = agents.find((a) => a.id === targetId) || agents[0];
   const visible = datasets.filter((d) => (suiteFilter === 'all' ? true : d.origin === suiteFilter));
@@ -191,11 +199,36 @@ export function RunModal({ lang, agents, datasets, initialAgentId, onClose, onLa
                 </button>
                 <button type="button" className={`option-pill-card ${grader === 'hybrid' ? 'is-active' : ''}`} onClick={() => setGrader('hybrid')}>
                   <div style={{ fontSize: 12.5, fontWeight: 650 }}>{lang === 'zh' ? '规则 + Judge' : 'Rules + Judge'}</div>
-                  <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 1 }}>T=0 Binary</div>
+                  <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 1 }}>Custom Rubric</div>
                 </button>
               </div>
             </div>
           </div>
+
+          {grader === 'hybrid' && judges.length > 0 && (
+            <div>
+              <span className="field-label">5. {lang === 'zh' ? '选择 LLM Judge 评分模板（可多选）' : 'Select LLM Judge Templates'}</span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
+                {judges.map((j) => {
+                  const picked = selectedJudges.includes(j.id);
+                  return (
+                    <button
+                      key={j.id}
+                      type="button"
+                      className={picked ? 'chip chip-indigo' : 'chip'}
+                      style={{ cursor: 'pointer', padding: '5px 10px', border: picked ? '1px solid var(--slate-indigo)' : '1px solid var(--border-soft)' }}
+                      onClick={() =>
+                        setSelectedJudges((prev) => (prev.includes(j.id) ? prev.filter((x) => x !== j.id) : [...prev, j.id]))
+                      }
+                    >
+                      {picked ? '✓ ' : '+ '}
+                      {j.name} ({j.score_type === 'numeric_1_5' ? '1-5' : 'Binary'})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div style={{ padding: '14px 22px', borderTop: '1px solid var(--border-soft)', background: 'var(--bg-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -218,7 +251,7 @@ export function RunModal({ lang, agents, datasets, initialAgentId, onClose, onLa
               type="button"
               className="btn-primary"
               disabled={pickedList.length === 0 || !targetId}
-              onClick={() => onLaunch(targetId, selected, repeatK, grader)}
+              onClick={() => onLaunch(targetId, selected, repeatK, grader, grader === 'hybrid' ? selectedJudges : [])}
             >
               {lang === 'zh' ? `立即执行评测 (${totalCases} 题) →` : `Run Evaluation (${totalCases}) →`}
             </button>

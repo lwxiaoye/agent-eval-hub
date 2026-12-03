@@ -6,6 +6,7 @@ import uuid
 from collections import defaultdict
 
 from .adapters import AdapterRegistry
+from .pricing import estimate_cost_usd
 from .repository import EvalRepository
 from .schemas import (
     AgentTarget,
@@ -13,6 +14,10 @@ from .schemas import (
     EvalResultRecord,
     EvalRunInfo,
     RunSummary,
+    ScoreItem,
+    SpanRecord,
+    TargetOutput,
+    TrialRecord,
 )
 from .scorers import BinaryLLMJudge, evaluate_case_output
 
@@ -68,7 +73,22 @@ class EvalRunner:
             current_step=f"Executing {len(all_cases)} cases × k={run.repeat_k} on {target.short_name}",
         )
 
-        adapter = self.registry.resolve(target)
+        try:
+            adapter = self.registry.resolve(target)
+        except Exception as exc:
+            await asyncio.to_thread(
+                self.repo.update_run_progress,
+                run_id,
+                status="failed",
+                progress=100.0,
+                current_step=f"Adapter error: {exc}",
+                finished=True,
+            )
+            return self.repo.get_run(run_id, include_results=True)  # type: ignore[return-value]
+        judge_templates = [
+            tpl for tid in (run.judge_template_ids or []) if (tpl := self.repo.get_judge_template(tid)) is not None
+        ]
+
         sem = asyncio.Semaphore(max(1, concurrency))
         completed_count = 0
         lock = asyncio.Lock()
@@ -81,35 +101,75 @@ class EvalRunner:
             async with sem:
                 if run_id in self._cancelled:
                     return None
-                trial_passes: list[bool] = []
-                last_scores = []
-                last_hard_ok = True
-                last_fail_cat = None
-                last_diag = ""
-                last_out = None
+                trials: list[TrialRecord] = []
                 latencies: list[float] = []
                 steps_list: list[int] = []
+                prompt_tokens_list: list[int] = []
+                completion_tokens_list: list[int] = []
                 tokens_list: list[int] = []
+                costs_list: list[float] = []
+                model_name = str((target.config or {}).get("model") or "")
+                custom_pricing = (target.config or {}).get("pricing")
 
-                for _ in range(max(1, run.repeat_k)):
-                    out = await adapter.invoke(target, case)
-                    scores, passed, hard_ok, fail_cat, diag = await evaluate_case_output(
-                        case, out, grader_mode=run.grader_mode, judge=self.judge
+                for trial_idx in range(1, max(1, run.repeat_k) + 1):
+                    try:
+                        out = await adapter.invoke(target, case)
+                    except Exception as exc:
+                        out = TargetOutput(
+                            error=f"Adapter invocation error: {exc}",
+                            spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="adapter.exception", kind="err", start_ms=0, duration_ms=0, status="error")],
+                        )
+                    cost_usd = (
+                        out.estimated_cost_usd
+                        if out.estimated_cost_usd > 0
+                        else estimate_cost_usd(
+                            model=model_name,
+                            prompt_tokens=out.prompt_tokens,
+                            completion_tokens=out.completion_tokens,
+                            total_tokens=out.total_tokens,
+                            custom_pricing=custom_pricing,
+                        )
                     )
-                    trial_passes.append(passed)
+                    scores, passed, hard_ok, fail_cat, diag = await evaluate_case_output(
+                        case, out, grader_mode=run.grader_mode, judge=self.judge, judge_templates=judge_templates
+                    )
+                    trials.append(
+                        TrialRecord(
+                            trial_index=trial_idx,
+                            passed=passed,
+                            hard_gate_passed=hard_ok,
+                            latency_ms=out.latency_ms,
+                            ttft_ms=out.ttft_ms,
+                            steps=out.steps,
+                            prompt_tokens=out.prompt_tokens,
+                            completion_tokens=out.completion_tokens,
+                            total_tokens=out.total_tokens,
+                            estimated_cost_usd=cost_usd,
+                            failure_category=fail_cat,
+                            diagnosis=diag,
+                            answer=out.answer,
+                            transcript=out.transcript,
+                            tool_calls=out.tool_calls,
+                            retrieved_chunks=out.retrieved_chunks,
+                            scores=scores,
+                            spans=out.spans,
+                        )
+                    )
                     latencies.append(out.latency_ms)
                     steps_list.append(out.steps)
+                    prompt_tokens_list.append(out.prompt_tokens)
+                    completion_tokens_list.append(out.completion_tokens)
                     tokens_list.append(out.total_tokens)
-                    last_scores = scores
-                    last_hard_ok = last_hard_ok and hard_ok
-                    last_fail_cat = fail_cat or last_fail_cat
-                    last_diag = diag
-                    last_out = out
+                    costs_list.append(cost_usd)
 
+                trial_passes = [t.passed for t in trials]
                 pass_at_k = 1.0 if any(trial_passes) else 0.0
                 pass_pow_k = 1.0 if all(trial_passes) else 0.0
                 overall_ok = all(trial_passes)
-                assert last_out is not None
+                overall_hard_ok = all(t.hard_gate_passed for t in trials)
+                # Surface the first failing trial so failures are never masked by a later passing retry
+                primary = next((t for t in trials if not t.passed), trials[-1])
+
                 rec = EvalResultRecord(
                     id=f"res-{uuid.uuid4().hex[:8]}",
                     run_id=run_id,
@@ -118,24 +178,34 @@ class EvalRunner:
                     case_title=case.title or case.prompt[:42],
                     dimension=case.dimension,
                     passed=overall_ok,
-                    hard_gate_passed=last_hard_ok,
+                    hard_gate_passed=overall_hard_ok,
                     pass_at_k=pass_at_k,
                     pass_pow_k=pass_pow_k,
                     latency_ms=round(sum(latencies) / len(latencies), 1),
-                    ttft_ms=last_out.ttft_ms,
+                    ttft_ms=primary.ttft_ms,
                     steps=round(sum(steps_list) / len(steps_list)),
+                    prompt_tokens=round(sum(prompt_tokens_list) / len(prompt_tokens_list)),
+                    completion_tokens=round(sum(completion_tokens_list) / len(completion_tokens_list)),
                     total_tokens=round(sum(tokens_list) / len(tokens_list)),
-                    failure_category=None if overall_ok else last_fail_cat,
-                    diagnosis=last_diag,
-                    answer_preview=last_out.answer[:600],
-                    scores=last_scores,
-                    spans=last_out.spans,
+                    estimated_cost_usd=round(sum(costs_list), 6),
+                    failure_category=None if overall_ok else primary.failure_category,
+                    diagnosis=primary.diagnosis,
+                    prompt=case.prompt,
+                    answer_preview=primary.answer[:600],
+                    full_answer=primary.answer,
+                    transcript=primary.transcript,
+                    tool_calls=primary.tool_calls,
+                    retrieved_chunks=primary.retrieved_chunks,
+                    scores=primary.scores,
+                    spans=primary.spans,
+                    trials=trials,
                 )
-                self.repo.add_result(rec)
+                await asyncio.to_thread(self.repo.add_result, rec)
                 async with lock:
                     completed_count += 1
                     pct = 5.0 + (completed_count / len(all_cases)) * 90.0
-                    self.repo.update_run_progress(
+                    await asyncio.to_thread(
+                        self.repo.update_run_progress,
                         run_id,
                         progress=pct,
                         current_step=f"Evaluated {completed_count}/{len(all_cases)} · {case.id} ({'PASS' if overall_ok else 'FAIL'})",
@@ -168,6 +238,7 @@ class EvalRunner:
         latencies = [r.latency_ms for r in results]
         steps = [r.steps for r in results]
         tokens = [r.total_tokens for r in results]
+        costs = [r.estimated_cost_usd for r in results]
 
         hard_total = 0
         hard_pass = 0
@@ -221,6 +292,9 @@ class EvalRunner:
             p95_latency_ms=_percentile(latencies, 95),
             avg_steps=round(sum(steps) / total, 2),
             avg_tokens=round(sum(tokens) / total, 1),
+            total_tokens=int(sum(tokens)),
+            total_cost_usd=round(sum(costs), 6),
+            avg_cost_usd=round(sum(costs) / total, 6),
             failure_breakdown=dict(fail_counts),
             dimension_metrics=dim_metrics,
             latency_split=latency_split,

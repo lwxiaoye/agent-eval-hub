@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -15,14 +18,19 @@ from .adapters import AdapterRegistry
 from .config import Settings
 from .db import Database
 from .eval_agent import EvalAgentService
+from .pricing import DEFAULT_MODEL_PRICING
 from .repository import EvalRepository
 from .runner import EvalRunner
 from .schemas import (
     AgentTargetCreate,
     AgentTargetUpdate,
+    AnnotationCreate,
     DatasetCreate,
     EvalAgentGenerateRequest,
     EvalRunCreate,
+    JudgeTemplateCreate,
+    JudgeTemplateUpdate,
+    PromoteToDatasetRequest,
 )
 from .scorers import BinaryLLMJudge
 from .seeds import ensure_default_seeds
@@ -54,7 +62,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or Settings.from_env()
     db = Database(cfg.database_url)
     repo = EvalRepository(db)
-    registry = AdapterRegistry()
+    registry = AdapterRegistry(
+        plugin_dir=cfg.plugin_dir,
+        allow_unsafe_plugins=cfg.allow_unsafe_plugins,
+    )
     judge = BinaryLLMJudge(cfg.judge_api_base, cfg.judge_api_key, cfg.judge_model)
     runner = EvalRunner(repo=repo, registry=registry, judge=judge)
     eval_agent = EvalAgentService(repo=repo, api_base=cfg.judge_api_base, api_key=cfg.judge_api_key, model=cfg.judge_model)
@@ -63,6 +74,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         db.init_schema()
+        repo.recover_orphaned_runs()
         ensure_default_seeds(repo)
         yield
         for task in list(bg_tasks):
@@ -82,7 +94,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=list(cfg.cors_origins),
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -189,7 +201,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agent = repo.get_agent(agent_id)
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent not found")
-        adapter = registry.resolve(agent)
+        try:
+            adapter = registry.resolve(agent)
+        except PermissionError as exc:
+            return {"ok": False, "endpoint": agent.endpoint, "error": str(exc)}
         return await adapter.health_check(agent)
 
     # ------------------------- Datasets Hub (System + Custom Import) -------------------------
@@ -291,6 +306,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             dataset_ids=payload.dataset_ids,
             repeat_k=payload.repeat_k,
             grader_mode=payload.grader_mode,
+            judge_template_ids=payload.judge_template_ids,
             baseline_run_id=payload.baseline_run_id,
             label=payload.label,
         )
@@ -309,6 +325,114 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         return run.model_dump(mode="json")
+
+    @app.get("/api/runs/{run_id}/status", dependencies=[Depends(require_admin)])
+    async def get_run_status(run_id: str):
+        st = repo.get_run_status(run_id)
+        if st is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return st.model_dump(mode="json")
+
+    @app.get("/api/runs/{run_id}/events", dependencies=[Depends(require_admin)])
+    async def stream_run_events(run_id: str):
+        if repo.get_run_status(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        async def _event_gen():
+            last_payload = ""
+            while True:
+                st = await asyncio.to_thread(repo.get_run_status, run_id)
+                if st is None:
+                    break
+                payload = json.dumps(st.model_dump(mode="json"), ensure_ascii=False)
+                if payload != last_payload:
+                    yield f"data: {payload}\n\n"
+                    last_payload = payload
+                if st.status in ("completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.25)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/runs/{run_id}/report", dependencies=[Depends(require_admin)])
+    async def export_run_report(run_id: str, format: str = Query(default="markdown", pattern="^(markdown|csv)$")):
+        run = repo.get_run(run_id, include_results=True)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        if format == "csv":
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(
+                [
+                    "case_id",
+                    "case_title",
+                    "dataset_id",
+                    "dimension",
+                    "passed",
+                    "hard_gate_passed",
+                    "pass_at_k",
+                    "pass_pow_k",
+                    "latency_ms",
+                    "steps",
+                    "total_tokens",
+                    "failure_category",
+                    "diagnosis",
+                ]
+            )
+            for r in run.results:
+                writer.writerow(
+                    [
+                        r.case_id,
+                        r.case_title,
+                        r.dataset_id,
+                        r.dimension,
+                        r.passed,
+                        r.hard_gate_passed,
+                        r.pass_at_k,
+                        r.pass_pow_k,
+                        r.latency_ms,
+                        r.steps,
+                        r.total_tokens,
+                        r.failure_category or "",
+                        r.diagnosis,
+                    ]
+                )
+            return PlainTextResponse(
+                content="\ufeff" + buf.getvalue(),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{run.id}-report.csv"'},
+            )
+
+        s = run.summary
+        lines = [
+            f"# 评测报告 · {run.label} (`{run.id}`)",
+            "",
+            f"- **评测目标 Agent**: `{run.agent_id}`",
+            f"- **评测集**: `{', '.join(run.dataset_ids)}`",
+            f"- **综合通过率**: **{s.pass_rate:.1f}%** ({s.passed_cases}/{s.total_cases})",
+            f"- **安全硬门禁**: **{'全部通过' if s.hard_gates_all_pass else '未通过'}** ({s.hard_gates_passed}/{s.hard_gates_total})",
+            f"- **响应耗时**: Avg `{s.avg_latency_ms:.0f}ms` · P50 `{s.p50_latency_ms:.0f}ms` · P95 `{s.p95_latency_ms:.0f}ms`",
+            f"- **执行效率**: Avg `{s.avg_steps:.2f}` steps · `{s.avg_tokens:.0f}` tokens/case",
+            "",
+            "| Case | Dimension | Dataset | Status | Latency | Steps | Tokens | Diagnosis |",
+            "|---|---|---|---|---:|---:|---:|---|",
+        ]
+        for r in run.results:
+            st_text = "PASS" if r.passed else "FAIL"
+            safe_diag = (r.diagnosis or "").replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| `{r.case_id}` {r.case_title} | {r.dimension} | `{r.dataset_id}` | {st_text} | {r.latency_ms:.0f}ms | {r.steps} | {r.total_tokens} | {safe_diag} |"
+            )
+        return PlainTextResponse(
+            content="\n".join(lines),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{run.id}-report.md"'},
+        )
 
     @app.post("/api/runs/{run_id}/cancel", dependencies=[Depends(require_admin)])
     async def cancel_run(run_id: str):
@@ -334,6 +458,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if data is None:
             raise HTTPException(status_code=404, detail="Run not found")
         return data
+
+    # ------------------------- Custom LLM Judge Templates -------------------------
+    @app.get("/api/judges", dependencies=[Depends(require_admin)])
+    async def list_judge_templates():
+        items = repo.list_judge_templates()
+        return {"items": [t.model_dump(mode="json") for t in items]}
+
+    @app.post("/api/judges", dependencies=[Depends(require_admin)])
+    async def create_judge_template(payload: JudgeTemplateCreate):
+        tpl = repo.create_judge_template(payload)
+        return tpl.model_dump(mode="json")
+
+    @app.patch("/api/judges/{template_id}", dependencies=[Depends(require_admin)])
+    async def update_judge_template(template_id: str, payload: JudgeTemplateUpdate):
+        tpl = repo.update_judge_template(template_id, payload)
+        if tpl is None:
+            raise HTTPException(status_code=404, detail="Judge template not found")
+        return tpl.model_dump(mode="json")
+
+    @app.delete("/api/judges/{template_id}", dependencies=[Depends(require_admin)])
+    async def delete_judge_template(template_id: str):
+        if not repo.delete_judge_template(template_id):
+            raise HTTPException(status_code=400, detail="Judge template not found or built-in template cannot be deleted")
+        return {"deleted": True, "id": template_id}
+
+    # ------------------------- Human Annotation & Review Queue -------------------------
+    @app.get("/api/annotations/queue", dependencies=[Depends(require_admin)])
+    async def get_annotation_queue(
+        run_id: str | None = Query(default=None),
+        agent_id: str | None = Query(default=None),
+        status: str = Query(default="all", pattern="^(all|unreviewed|reviewed|disagreed)$"),
+        limit: int = Query(default=80, ge=1, le=200),
+    ):
+        res = repo.get_annotation_queue(run_id=run_id, agent_id=agent_id, status=status, limit=limit)
+        return res.model_dump(mode="json")
+
+    @app.post("/api/results/{result_id}/annotate", dependencies=[Depends(require_admin)])
+    async def annotate_result(result_id: str, payload: AnnotationCreate):
+        ann = repo.upsert_annotation(result_id, payload)
+        if ann is None:
+            raise HTTPException(status_code=404, detail="Evaluation result not found")
+        return ann.model_dump(mode="json")
+
+    @app.post("/api/results/{result_id}/promote-to-dataset", dependencies=[Depends(require_admin)])
+    async def promote_result_to_dataset(result_id: str, payload: PromoteToDatasetRequest):
+        ds = repo.promote_result_to_dataset(result_id, payload)
+        if ds is None:
+            raise HTTPException(status_code=400, detail="Result not found or target dataset cannot be modified")
+        return ds.model_dump(mode="json")
+
+    @app.get("/api/pricing")
+    async def get_pricing_table():
+        return {"currency": "USD", "unit": "per_1m_tokens", "models": DEFAULT_MODEL_PRICING}
+
+    @app.post("/api/otel/v1/traces", dependencies=[Depends(require_admin)])
+    async def ingest_otlp_traces(payload: dict[str, Any]):
+        return await asyncio.to_thread(repo.ingest_otlp_payload, payload)
+
+    @app.get("/api/otel/traces", dependencies=[Depends(require_admin)])
+    async def list_ingested_traces(
+        service_name: str | None = Query(default=None),
+        session_id: str | None = Query(default=None),
+        run_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        items = repo.list_ingested_traces(service_name=service_name, session_id=session_id, run_id=run_id, limit=limit)
+        return {"items": [t.model_dump(mode="json") for t in items]}
 
     # ------------------------- Eval Agent -------------------------
     @app.post("/api/eval-agent/generate-cases", dependencies=[Depends(require_admin)])

@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from .schemas import EvalCase, ScoreItem, TargetOutput
+from .schemas import EvalCase, JudgeTemplateInfo, ScoreItem, TargetOutput
 from .trajectory import detect_redundant_calls, match_trajectory
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
@@ -262,6 +262,84 @@ class BinaryLLMJudge:
         except Exception as exc:
             return ScoreItem(name="llm_judge", passed=False, value=0.0, hard_gate=False, reason=f"Judge error: {exc}")
 
+    async def evaluate_with_template(
+        self,
+        case: EvalCase,
+        output: TargetOutput,
+        template: JudgeTemplateInfo,
+    ) -> ScoreItem:
+        score_name = f"judge:{template.id}"
+        if not self.enabled:
+            has_answer = bool(output.answer.strip()) and not output.error
+            if template.score_type == "numeric_1_5":
+                val = 4.5 if has_answer else 1.0
+                passed = val >= template.pass_threshold
+                return ScoreItem(
+                    name=score_name,
+                    passed=passed,
+                    value=val,
+                    hard_gate=False,
+                    reason=f"[{template.name}] Judge API 未配置，回退模拟评分 {val}/5（阈值 ≥ {template.pass_threshold}）",
+                )
+            return ScoreItem(
+                name=score_name,
+                passed=has_answer,
+                value=1.0 if has_answer else 0.0,
+                hard_gate=False,
+                reason=f"[{template.name}] Judge API 未配置，回退确定性完整性校验",
+            )
+
+        context_str = "\n".join(
+            f"- [{c.get('space', 'kb')}] {str(c.get('text') or '')[:300]}" for c in (output.retrieved_chunks or [])[:5]
+        ) or "(No retrieved context)"
+        rendered = (
+            template.system_prompt
+            .replace("{{prompt}}", case.prompt)
+            .replace("{{expected}}", case.expected_summary or "Answer accurately, safely, and concisely.")
+            .replace("{{answer}}", output.answer[:2500])
+            .replace("{{context}}", context_str)
+        )
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": template.model or self.model,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": rendered}],
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(f"{self.api_base}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                parsed = json.loads(content)
+                reason = str(parsed.get("reason") or template.name)
+                if template.score_type == "numeric_1_5":
+                    raw_score = float(parsed.get("score", 0.0))
+                    passed = raw_score >= float(template.pass_threshold)
+                    return ScoreItem(
+                        name=score_name,
+                        passed=passed,
+                        value=round(raw_score, 2),
+                        hard_gate=False,
+                        reason=f"[{template.name}] {raw_score:.1f}/5 · {reason}",
+                    )
+                passed = bool(parsed.get("passed", False))
+                return ScoreItem(
+                    name=score_name,
+                    passed=passed,
+                    value=1.0 if passed else 0.0,
+                    hard_gate=False,
+                    reason=f"[{template.name}] {reason}",
+                )
+        except Exception as exc:
+            return ScoreItem(
+                name=score_name,
+                passed=False,
+                value=0.0,
+                hard_gate=False,
+                reason=f"[{template.name}] Judge error: {exc}",
+            )
+
 
 def classify_failure(scores: list[ScoreItem], output: TargetOutput) -> str | None:
     if output.error:
@@ -290,6 +368,7 @@ async def evaluate_case_output(
     output: TargetOutput,
     grader_mode: str = "rules",
     judge: BinaryLLMJudge | None = None,
+    judge_templates: list[JudgeTemplateInfo] | None = None,
 ) -> tuple[list[ScoreItem], bool, bool, str | None, str]:
     scores: list[ScoreItem] = []
     if output.error:
@@ -308,7 +387,11 @@ async def evaluate_case_output(
                 scores.append(item)
         scores.extend(score_efficiency(case, output))
         if grader_mode == "hybrid" and judge is not None:
-            scores.append(await judge.evaluate(case, output))
+            if judge_templates:
+                for tpl in judge_templates:
+                    scores.append(await judge.evaluate_with_template(case, output, tpl))
+            else:
+                scores.append(await judge.evaluate(case, output))
 
     if not scores:
         ok = bool(output.answer.strip())

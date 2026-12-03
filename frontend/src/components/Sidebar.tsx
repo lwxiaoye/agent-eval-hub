@@ -177,6 +177,13 @@ export function Sidebar({
             {failCount}
           </span>
         </button>
+        <button type="button" className={`nav-btn ico-hit ${view === 'review' ? 'is-active' : ''}`} onClick={() => onSelectView('review')}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.6" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M5.2 8.2L7.2 10.2L11 6.2" stroke="var(--slate-indigo)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          <span>{tr(lang, 'navReview')}</span>
+        </button>
         <button type="button" className={`nav-btn ico-hit ${view === 'targets' ? 'is-active' : ''}`} onClick={() => onSelectView('targets')}>
           <AgentsIcon />
           <span>{tr(lang, 'navTargets')}</span>

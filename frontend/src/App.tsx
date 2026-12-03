@@ -14,6 +14,7 @@ import type {
   DiagnoseResponse,
   EvalResultRecord,
   EvalRunInfo,
+  JudgeTemplateInfo,
   LangMode,
   RunDiffResponse,
   ThemeMode,
@@ -24,6 +25,7 @@ import { AgentsView } from './views/AgentsView';
 import { CompareView } from './views/CompareView';
 import { DatasetsView } from './views/DatasetsView';
 import { OverviewView } from './views/OverviewView';
+import { ReviewView } from './views/ReviewView';
 import { TracesView } from './views/TracesView';
 
 export default function App() {
@@ -33,6 +35,8 @@ export default function App() {
   const [dbDialect, setDbDialect] = useState('postgresql');
   const [agents, setAgents] = useState<AgentItem[]>([]);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
+  const [judges, setJudges] = useState<JudgeTemplateInfo[]>([]);
+  const [allRuns, setAllRuns] = useState<EvalRunInfo[]>([]);
   const [activeAgentId, setActiveAgentId] = useState<string>('');
   const [activeRun, setActiveRun] = useState<EvalRunInfo | null>(null);
   const [activeDiff, setActiveDiff] = useState<RunDiffResponse | null>(null);
@@ -99,10 +103,18 @@ export default function App() {
   const refreshAll = useCallback(
     async (preferAgentId?: string) => {
       try {
-        const [h, ag, ds] = await Promise.all([evalApi.health(), evalApi.listAgents(), evalApi.listDatasets()]);
+        const [h, ag, ds, runsRes, judgesRes] = await Promise.all([
+          evalApi.health(),
+          evalApi.listAgents(),
+          evalApi.listDatasets(),
+          evalApi.listRuns(undefined, 50),
+          evalApi.listJudges(),
+        ]);
         setDbDialect(h.database_dialect || 'postgresql');
         setAgents(ag.items);
         setDatasets(ds.items);
+        setAllRuns(runsRes.items);
+        setJudges(judgesRes.items);
         const targetId =
           preferAgentId && ag.items.some((a) => a.id === preferAgentId)
             ? preferAgentId
@@ -151,36 +163,88 @@ export default function App() {
     if (target) showToast(lang === 'zh' ? `已切换至评测目标：${target.name}` : `Active target: ${target.name}`, 'info');
   };
 
-  const handleExecuteRun = async (agentId: string, datasetIds: string[], repeatK: number, grader: 'rules' | 'hybrid') => {
+  const handleCompareRuns = async (baselineId: string, currentId: string) => {
+    try {
+      const diffRes = await evalApi.getRunDiff(currentId, baselineId);
+      setActiveDiff(diffRes);
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleExecuteRun = async (
+    agentId: string,
+    datasetIds: string[],
+    repeatK: number,
+    grader: 'rules' | 'hybrid',
+    judgeTemplateIds: string[] = [],
+  ) => {
     setRunModalOpen(false);
     setActiveAgentId(agentId);
     try {
-      const created = await evalApi.launchRun({ agent_id: agentId, dataset_ids: datasetIds, repeat_k: repeatK, grader_mode: grader });
+      const created = await evalApi.launchRun({
+        agent_id: agentId,
+        dataset_ids: datasetIds,
+        repeat_k: repeatK,
+        grader_mode: grader,
+        judge_template_ids: judgeTemplateIds,
+      });
       setLiveRun({ title: `${created.label} (${created.id})`, step: created.current_step || '正在执行...', progress: 5 });
-      const timer = window.setInterval(async () => {
-        try {
-          const cur = await evalApi.getRun(created.id);
-          setLiveRun({ title: `${cur.label} (${cur.id})`, step: cur.current_step || cur.status, progress: cur.progress || 0 });
-          if (['completed', 'failed', 'cancelled'].includes(cur.status)) {
-            window.clearInterval(timer);
-            window.setTimeout(async () => {
-              setLiveRun(null);
-              await refreshAll(agentId);
-              const sum = cur.summary;
-              const allGood = cur.status === 'completed' && sum.hard_gates_all_pass && Number(sum.pass_rate || 0) >= 90;
-              const zhMsg =
-                cur.status === 'completed'
-                  ? `第 ${cur.seq} 次评测完成 · 综合通过率 ${sum.pass_rate}%（${sum.hard_gates_all_pass ? '硬门禁全部通过' : '存在硬门禁拦截'}）`
-                  : `第 ${cur.seq} 次评测已结束（状态：${cur.status}）`;
-              const enMsg = `Run #${cur.seq} ${cur.status.toUpperCase()} · Pass Rate ${sum.pass_rate}%`;
-              showToast(lang === 'zh' ? zhMsg : enMsg, allGood ? 'success' : 'error');
-            }, 400);
-          }
-        } catch {
-          window.clearInterval(timer);
+
+      const finishRun = (cur: { seq: number; status: string; summary: { pass_rate: number; hard_gates_all_pass: boolean } }) => {
+        window.setTimeout(async () => {
           setLiveRun(null);
-        }
-      }, 280);
+          await refreshAll(agentId);
+          const sum = cur.summary;
+          const allGood = cur.status === 'completed' && sum.hard_gates_all_pass && Number(sum.pass_rate || 0) >= 90;
+          const zhMsg =
+            cur.status === 'completed'
+              ? `第 ${cur.seq} 次评测完成 · 综合通过率 ${sum.pass_rate}%（${sum.hard_gates_all_pass ? '硬门禁全部通过' : '存在硬门禁拦截'}）`
+              : `第 ${cur.seq} 次评测已结束（状态：${cur.status}）`;
+          const enMsg = `Run #${cur.seq} ${cur.status.toUpperCase()} · Pass Rate ${sum.pass_rate}%`;
+          showToast(lang === 'zh' ? zhMsg : enMsg, allGood ? 'success' : 'error');
+        }, 300);
+      };
+
+      const startLightweightPoll = () => {
+        const timer = window.setInterval(async () => {
+          try {
+            const cur = await evalApi.getRunStatus(created.id);
+            setLiveRun({ title: `${cur.label} (${cur.id})`, step: cur.current_step || cur.status, progress: cur.progress || 0 });
+            if (['completed', 'failed', 'cancelled'].includes(cur.status)) {
+              window.clearInterval(timer);
+              finishRun(cur);
+            }
+          } catch {
+            window.clearInterval(timer);
+            setLiveRun(null);
+          }
+        }, 500);
+      };
+
+      if (typeof EventSource !== 'undefined') {
+        const es = new EventSource(`/api/runs/${encodeURIComponent(created.id)}/events`);
+        let settled = false;
+        es.onmessage = (ev) => {
+          try {
+            const cur = JSON.parse(ev.data);
+            setLiveRun({ title: `${cur.label} (${cur.id})`, step: cur.current_step || cur.status, progress: cur.progress || 0 });
+            if (['completed', 'failed', 'cancelled'].includes(cur.status)) {
+              settled = true;
+              es.close();
+              finishRun(cur);
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+        es.onerror = () => {
+          es.close();
+          if (!settled) startLightweightPoll();
+        };
+      } else {
+        startLightweightPoll();
+      }
     } catch (e) {
       showToast((e as Error).message, 'error');
     }
@@ -309,7 +373,15 @@ export default function App() {
               onRunSuite={(dsId) => activeAgent && void handleExecuteRun(activeAgent.id, [dsId], 1, 'rules')}
             />
           )}
-          {view === 'compare' && <CompareView lang={lang} diff={activeDiff} />}
+          {view === 'compare' && (
+            <CompareView
+              lang={lang}
+              diff={activeDiff}
+              runs={allRuns}
+              agents={agents}
+              onCompareRuns={(baseId, curId) => void handleCompareRuns(baseId, curId)}
+            />
+          )}
           {view === 'traces' && (
             <TracesView
               lang={lang}
@@ -317,6 +389,23 @@ export default function App() {
               diagnosis={activeDiag}
               onRunDiagnose={() => void handleDiagnose()}
               onInspectTrace={(r) => setInspectTrace(r)}
+            />
+          )}
+          {view === 'review' && (
+            <ReviewView
+              lang={lang}
+              activeRun={activeRun}
+              judges={judges}
+              datasets={datasets}
+              onRefreshJudges={async () => {
+                const res = await evalApi.listJudges();
+                setJudges(res.items);
+              }}
+              onRefreshDatasets={async () => {
+                const res = await evalApi.listDatasets();
+                setDatasets(res.items);
+              }}
+              onToast={showToast}
             />
           )}
           {view === 'targets' && (
@@ -361,9 +450,10 @@ export default function App() {
           lang={lang}
           agents={agents}
           datasets={datasets}
+          judges={judges}
           initialAgentId={activeAgent?.id || ''}
           onClose={() => setRunModalOpen(false)}
-          onLaunch={(aid, dsIds, k, g) => void handleExecuteRun(aid, dsIds, k, g)}
+          onLaunch={(aid, dsIds, k, g, jIds) => void handleExecuteRun(aid, dsIds, k, g, jIds)}
         />
       )}
 

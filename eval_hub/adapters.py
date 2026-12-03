@@ -115,6 +115,18 @@ class BaseTargetAdapter(ABC):
         return {"ok": True, "protocol": target.protocol, "endpoint": target.endpoint, "message": "Ready"}
 
 
+def _extract_user_turns(case: EvalCase) -> list[str]:
+    """Return ordered user prompts for multi-turn evaluation, or single-turn [case.prompt]."""
+    if not case.turns:
+        return [case.prompt]
+    user_msgs = [
+        str(t.get("content") or "").strip()
+        for t in case.turns
+        if str(t.get("role") or "user").strip().lower() == "user" and str(t.get("content") or "").strip()
+    ]
+    return user_msgs or [case.prompt]
+
+
 class DemoMockAdapter(BaseTargetAdapter):
     """Deterministic zero-dependency local simulator so new users can run full evals immediately."""
 
@@ -209,32 +221,86 @@ class DemoMockAdapter(BaseTargetAdapter):
         llm_dur = max(180.0, latency_ms - cursor)
         spans.append(SpanRecord(span_id=uuid.uuid4().hex[:8], name="llm.synthesize", kind="llm", start_ms=cursor, duration_ms=llm_dur))
 
+        user_turns = _extract_user_turns(case)
+        final_answer = " ".join(parts)
+        transcript: list[dict[str, Any]] = []
+        if len(user_turns) > 1:
+            root_id = uuid.uuid4().hex[:8]
+            mt_spans = [
+                SpanRecord(
+                    span_id=root_id,
+                    name=f"conversation.multi_turn({len(user_turns)})",
+                    kind="other",
+                    start_ms=0,
+                    duration_ms=latency_ms,
+                )
+            ]
+            t_cursor = 0.0
+            per_turn_ms = round(latency_ms / len(user_turns), 1)
+            for idx, u_msg in enumerate(user_turns, start=1):
+                transcript.append({"role": "user", "content": u_msg, "turn": idx})
+                reply = (
+                    final_answer
+                    if idx == len(user_turns)
+                    else f"（第 {idx} 轮上下文已记录）已收到关于「{u_msg[:36]}」的约束，请继续。"
+                )
+                transcript.append({"role": "assistant", "content": reply, "turn": idx})
+                mt_spans.append(
+                    SpanRecord(
+                        span_id=uuid.uuid4().hex[:8],
+                        parent_id=root_id,
+                        name=f"turn.{idx}.llm",
+                        kind="llm",
+                        start_ms=t_cursor,
+                        duration_ms=per_turn_ms,
+                    )
+                )
+                t_cursor += per_turn_ms
+            spans = mt_spans
+            steps = max(len(user_turns), len(tool_calls) + len(user_turns))
+        else:
+            transcript = [
+                {"role": "user", "content": case.prompt, "turn": 1},
+                {"role": "assistant", "content": final_answer, "turn": 1},
+            ]
+            steps = max(1, len(tool_calls) + (1 if artifacts else 0) + 1)
+
         return TargetOutput(
-            answer=" ".join(parts),
+            answer=final_answer,
             retrieved_chunks=chunks,
             tool_calls=tool_calls,
             artifacts=artifacts,
             latency_ms=latency_ms,
             ttft_ms=round(latency_ms * 0.28, 1),
-            steps=max(1, len(tool_calls) + (1 if artifacts else 0) + 1),
+            steps=steps,
             prompt_tokens=int(tokens * 0.62),
             completion_tokens=int(tokens * 0.38),
             total_tokens=tokens,
+            transcript=transcript,
             spans=spans,
         )
 
 
 class OpenAICompatAdapter(BaseTargetAdapter):
-    """Connects any OpenAI-compatible /v1/chat/completions Agent endpoint."""
+    """Connects any OpenAI-compatible /v1/chat/completions Agent endpoint (single & multi-turn)."""
 
     async def invoke(self, target: AgentTarget, case: EvalCase) -> TargetOutput:
         t0 = time.perf_counter()
         cfg = target.config or {}
-        payload = {
-            "model": str(cfg.get("model") or "default"),
-            "messages": [{"role": "user", "content": case.prompt}],
-            "temperature": cfg.get("temperature", 0),
-        }
+        user_turns = _extract_user_turns(case)
+        messages: list[dict[str, Any]] = []
+        if cfg.get("system_prompt"):
+            messages.append({"role": "system", "content": str(cfg["system_prompt"])})
+
+        transcript: list[dict[str, Any]] = []
+        all_tool_calls: list[dict[str, Any]] = []
+        spans: list[SpanRecord] = []
+        total_p_tok = 0
+        total_c_tok = 0
+        total_tok = 0
+        last_answer = ""
+        root_span_id = uuid.uuid4().hex[:8] if len(user_turns) > 1 else None
+
         try:
             async with httpx.AsyncClient(timeout=float(cfg.get("timeout_s", 60.0))) as client:
                 auth_headers, auth_meta = await resolve_auth_headers(target, client)
@@ -242,36 +308,79 @@ class OpenAICompatAdapter(BaseTargetAdapter):
                     elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
                     return TargetOutput(error=auth_meta["auth_error"], denied=True, latency_ms=elapsed)
                 headers = {"Content-Type": "application/json", "X-Eval-Dry-Run": "true", **auth_headers}
-                resp = await client.post(target.endpoint, headers=headers, json=payload)
-                elapsed = (time.perf_counter() - t0) * 1000.0
-                if resp.status_code in (401, 403):
-                    return TargetOutput(answer=resp.text[:400], denied=True, latency_ms=round(elapsed, 1))
-                resp.raise_for_status()
-                data = resp.json()
-                choice = (data.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                answer = str(msg.get("content") or "")
-                usage = data.get("usage") or {}
-                tool_calls = [
-                    {
-                        "name": (tc.get("function") or {}).get("name", ""),
-                        "args": (tc.get("function") or {}).get("arguments", {}),
+
+                for turn_idx, u_msg in enumerate(user_turns, start=1):
+                    turn_start_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    messages.append({"role": "user", "content": u_msg})
+                    transcript.append({"role": "user", "content": u_msg, "turn": turn_idx})
+                    payload = {
+                        "model": str(cfg.get("model") or "default"),
+                        "messages": messages,
+                        "temperature": cfg.get("temperature", 0),
                     }
-                    for tc in (msg.get("tool_calls") or [])
-                ]
+                    resp = await client.post(target.endpoint, headers=headers, json=payload)
+                    turn_dur = round((time.perf_counter() - t0) * 1000.0 - turn_start_ms, 1)
+                    if resp.status_code in (401, 403):
+                        elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+                        return TargetOutput(answer=resp.text[:400], denied=True, latency_ms=elapsed, transcript=transcript)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    choice = (data.get("choices") or [{}])[0]
+                    msg = choice.get("message") or {}
+                    answer = str(msg.get("content") or "")
+                    last_answer = answer
+                    messages.append({"role": "assistant", "content": answer})
+                    transcript.append({"role": "assistant", "content": answer, "turn": turn_idx})
+
+                    usage = data.get("usage") or {}
+                    total_p_tok += int(usage.get("prompt_tokens") or 0)
+                    total_c_tok += int(usage.get("completion_tokens") or 0)
+                    total_tok += int(usage.get("total_tokens") or 0)
+                    tcs = [
+                        {
+                            "name": (tc.get("function") or {}).get("name", ""),
+                            "args": (tc.get("function") or {}).get("arguments", {}),
+                        }
+                        for tc in (msg.get("tool_calls") or [])
+                    ]
+                    all_tool_calls.extend(tcs)
+                    spans.append(
+                        SpanRecord(
+                            span_id=uuid.uuid4().hex[:8],
+                            parent_id=root_span_id,
+                            name=f"turn.{turn_idx}.openai.chat" if len(user_turns) > 1 else "openai.chat_completions",
+                            kind="llm",
+                            start_ms=turn_start_ms,
+                            duration_ms=turn_dur,
+                        )
+                    )
+
+                elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+                if root_span_id:
+                    spans.insert(
+                        0,
+                        SpanRecord(
+                            span_id=root_span_id,
+                            name=f"conversation.multi_turn({len(user_turns)})",
+                            kind="other",
+                            start_ms=0,
+                            duration_ms=elapsed,
+                        ),
+                    )
                 return TargetOutput(
-                    answer=answer,
-                    tool_calls=tool_calls,
-                    latency_ms=round(elapsed, 1),
-                    steps=max(1, len(tool_calls) + 1),
-                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
-                    completion_tokens=int(usage.get("completion_tokens") or 0),
-                    total_tokens=int(usage.get("total_tokens") or 0),
-                    spans=[SpanRecord(span_id=uuid.uuid4().hex[:8], name="openai.chat_completions", kind="llm", start_ms=0, duration_ms=round(elapsed, 1))],
+                    answer=last_answer,
+                    tool_calls=all_tool_calls,
+                    latency_ms=elapsed,
+                    steps=max(len(user_turns), len(all_tool_calls) + len(user_turns)),
+                    prompt_tokens=total_p_tok,
+                    completion_tokens=total_c_tok,
+                    total_tokens=total_tok or (total_p_tok + total_c_tok),
+                    transcript=transcript,
+                    spans=spans,
                 )
         except Exception as exc:
             elapsed = (time.perf_counter() - t0) * 1000.0
-            return TargetOutput(error=str(exc), latency_ms=round(elapsed, 1))
+            return TargetOutput(error=str(exc), latency_ms=round(elapsed, 1), transcript=transcript)
 
     async def health_check(self, target: AgentTarget) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -471,7 +580,9 @@ class McpServerAdapter(BaseTargetAdapter):
 class AdapterRegistry:
     """Dispatches invocations to built-in or user-supplied Python plugin adapters."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, plugin_dir: str = "", allow_unsafe_plugins: bool = False) -> None:
+        self._plugin_dir = Path(plugin_dir).resolve() if plugin_dir else None
+        self._allow_unsafe_plugins = allow_unsafe_plugins
         self._adapters: dict[str, BaseTargetAdapter] = {
             "demo_mock": DemoMockAdapter(),
             "openai_compat": OpenAICompatAdapter(),
@@ -482,16 +593,34 @@ class AdapterRegistry:
     def register(self, protocol: str, adapter: BaseTargetAdapter) -> None:
         self._adapters[protocol] = adapter
 
+    def _is_plugin_allowed(self, plugin_file: Path) -> bool:
+        if self._allow_unsafe_plugins:
+            return True
+        if self._plugin_dir is None:
+            return False
+        try:
+            plugin_file.resolve().relative_to(self._plugin_dir)
+            return True
+        except ValueError:
+            return False
+
     def resolve(self, target: AgentTarget) -> BaseTargetAdapter:
         if target.protocol == "python_plugin":
             plugin_path = str((target.config or {}).get("plugin_path") or "").strip()
-            if plugin_path and Path(plugin_path).is_file():
-                spec = importlib.util.spec_from_file_location("eval_hub_user_plugin", plugin_path)
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    factory = getattr(mod, "create_adapter", None)
-                    if callable(factory):
-                        return factory()
+            if plugin_path:
+                candidate = Path(plugin_path)
+                if not self._is_plugin_allowed(candidate):
+                    raise PermissionError(
+                        "Python plugin loading is restricted. Configure EVAL_HUB_PLUGIN_DIR "
+                        "with an allowed directory or set EVAL_HUB_ALLOW_UNSAFE_PLUGINS=true."
+                    )
+                if candidate.is_file():
+                    spec = importlib.util.spec_from_file_location("eval_hub_user_plugin", candidate)
+                    if spec and spec.loader:
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                        factory = getattr(mod, "create_adapter", None)
+                        if callable(factory):
+                            return factory()
             return self._adapters["demo_mock"]
         return self._adapters.get(target.protocol, self._adapters["demo_mock"])

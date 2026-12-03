@@ -1,12 +1,19 @@
 import type {
   AgentItem,
   AgentTestResponse,
+  AnnotationInfo,
+  AnnotationQueueResponse,
+  AnnotationVerdict,
   DatasetInfo,
   DiagnoseResponse,
   EvalRunInfo,
   HealthResponse,
+  IngestedTraceInfo,
+  JudgeScoreType,
+  JudgeTemplateInfo,
   ProtocolType,
   RunDiffResponse,
+  RunStatusResponse,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -67,14 +74,67 @@ export const evalApi = {
   generateCases: (payload: { agent_id: string; focus: string; count: number }) =>
     request<DatasetInfo>('/api/eval-agent/generate-cases', { method: 'POST', body: JSON.stringify(payload) }),
 
+  listRuns: (agentId?: string, limit = 50) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (agentId) qs.set('agent_id', agentId);
+    return request<{ items: EvalRunInfo[] }>(`/api/runs?${qs.toString()}`);
+  },
   launchRun: (payload: {
     agent_id: string;
     dataset_ids: string[];
     repeat_k: number;
     grader_mode: 'rules' | 'hybrid';
+    judge_template_ids?: string[];
   }) => request<EvalRunInfo>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
   getRun: (runId: string) => request<EvalRunInfo>(`/api/runs/${runId}`),
-  getRunDiff: (runId: string) => request<RunDiffResponse>(`/api/runs/${runId}/diff`),
+  getRunStatus: (runId: string) => request<RunStatusResponse>(`/api/runs/${runId}/status`),
+  getRunDiff: (runId: string, baselineId?: string) => {
+    const qs = baselineId ? `?baseline_id=${encodeURIComponent(baselineId)}` : '';
+    return request<RunDiffResponse>(`/api/runs/${runId}/diff${qs}`);
+  },
+  getReportUrl: (runId: string, format: 'markdown' | 'csv') =>
+    `/api/runs/${encodeURIComponent(runId)}/report?format=${format}`,
   diagnoseRun: (runId: string) =>
     request<DiagnoseResponse>(`/api/eval-agent/diagnose/${runId}`, { method: 'POST' }),
+
+  listJudges: () => request<{ items: JudgeTemplateInfo[] }>('/api/judges'),
+  createJudge: (payload: {
+    name: string;
+    description: string;
+    score_type: JudgeScoreType;
+    pass_threshold: number;
+    system_prompt: string;
+    model?: string;
+  }) => request<JudgeTemplateInfo>('/api/judges', { method: 'POST', body: JSON.stringify(payload) }),
+  updateJudge: (
+    id: string,
+    payload: {
+      name?: string;
+      description?: string;
+      score_type?: JudgeScoreType;
+      pass_threshold?: number;
+      system_prompt?: string;
+      model?: string;
+    },
+  ) => request<JudgeTemplateInfo>(`/api/judges/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteJudge: (id: string) => request<{ deleted: boolean }>(`/api/judges/${id}`, { method: 'DELETE' }),
+
+  getAnnotationQueue: (params?: { runId?: string; agentId?: string; status?: 'all' | 'unreviewed' | 'reviewed' | 'disagreed' }) => {
+    const qs = new URLSearchParams();
+    if (params?.runId) qs.set('run_id', params.runId);
+    if (params?.agentId) qs.set('agent_id', params.agentId);
+    if (params?.status) qs.set('status', params.status);
+    return request<AnnotationQueueResponse>(`/api/annotations/queue?${qs.toString()}`);
+  },
+  annotateResult: (
+    resultId: string,
+    payload: { verdict: AnnotationVerdict; score?: number | null; labels: string[]; comment: string; reviewer?: string },
+  ) => request<AnnotationInfo>(`/api/results/${resultId}/annotate`, { method: 'POST', body: JSON.stringify(payload) }),
+  promoteResultToDataset: (
+    resultId: string,
+    payload: { dataset_id?: string | null; new_dataset_name?: string; expected_summary?: string; expected_anchors?: string[]; hard_gate?: boolean },
+  ) => request<DatasetInfo>(`/api/results/${resultId}/promote-to-dataset`, { method: 'POST', body: JSON.stringify(payload) }),
+
+  listIngestedTraces: (limit = 50) =>
+    request<{ items: IngestedTraceInfo[] }>(`/api/otel/traces?limit=${limit}`),
 };
