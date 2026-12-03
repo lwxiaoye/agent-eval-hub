@@ -222,12 +222,23 @@ export interface RunDiffResponse {
 export interface DiagnoseResponse {
   run_id: string;
   agent_id: string;
+  mode?: 'llm_agent' | 'rule_based';
+  model?: string;
   pass_rate: number;
   hard_gates_all_pass: boolean;
   failed_count: number;
   failure_breakdown: Record<string, number>;
   slowest_cases: Array<{ case_id: string; title: string; latency_ms: number }>;
+  root_cause_summary?: string;
   recommendations: string[];
+  suggested_system_prompt?: string;
+}
+
+export interface LlmSettingsInfo {
+  configured: boolean;
+  api_base: string;
+  model: string;
+  api_key_masked: string;
 }
 
 export interface HealthResponse {

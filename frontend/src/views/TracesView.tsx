@@ -20,11 +20,12 @@ interface TracesViewProps {
   diagnosis: DiagnoseResponse | null;
   judges: JudgeTemplateInfo[];
   onRunDiagnose: () => void;
+  onSaveSuggestedPrompt?: (promptName: string, systemPrompt: string) => Promise<void>;
   onInspectTrace: (r: EvalResultRecord) => void;
   onToast: (msg: string, kind?: ToastKind) => void;
 }
 
-export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInspectTrace, onToast }: TracesViewProps) {
+export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onSaveSuggestedPrompt, onInspectTrace, onToast }: TracesViewProps) {
   const [tab, setTab] = useState<'eval' | 'otlp' | 'rules'>('eval');
   const [otlpTraces, setOtlpTraces] = useState<IngestedTraceInfo[]>([]);
   const [otlpThreads, setOtlpThreads] = useState<OtlpThreadInfo[]>([]);
@@ -186,9 +187,25 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
             <>
               {diagnosis && (
                 <div className="card anim-in" style={{ padding: '16px 20px', marginBottom: 14, borderColor: 'var(--slate-indigo)' }}>
-                  <div style={{ fontSize: 13, fontWeight: 650, color: 'var(--slate-indigo)', marginBottom: 6 }}>
-                    {lang === 'zh' ? 'Eval Agent 智能归因报告' : 'Eval Agent Diagnosis'} · {diagnosis.run_id}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <strong style={{ fontSize: 13.5, color: 'var(--slate-indigo)' }}>
+                        {lang === 'zh' ? 'Eval Agent 智能归因报告' : 'Eval Agent Diagnosis'} · {diagnosis.run_id}
+                      </strong>
+                      <span className={`chip ${diagnosis.mode === 'llm_agent' ? 'chip-jade' : ''}`} style={{ fontSize: 11 }}>
+                        {diagnosis.mode === 'llm_agent'
+                          ? `${diagnosis.model || 'LLM'} ${lang === 'zh' ? '深度归因' : 'LLM Analysis'}`
+                          : lang === 'zh'
+                            ? '规则归因'
+                            : 'Rule-based'}
+                      </span>
+                    </div>
                   </div>
+                  {diagnosis.root_cause_summary && (
+                    <div style={{ fontSize: 13, color: 'var(--ink-primary)', fontWeight: 500, marginBottom: 8 }}>
+                      {diagnosis.root_cause_summary}
+                    </div>
+                  )}
                   <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, color: 'var(--ink-secondary)' }}>
                     {diagnosis.recommendations.map((rec, i) => (
                       <li key={i} style={{ margin: '3px 0' }}>
@@ -196,6 +213,28 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onInsp
                       </li>
                     ))}
                   </ul>
+                  {diagnosis.suggested_system_prompt && (
+                    <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12, fontWeight: 650, color: 'var(--ink-primary)' }}>
+                          {lang === 'zh' ? 'AI 建议的新版 System Prompt' : 'Suggested System Prompt'}
+                        </span>
+                        {onSaveSuggestedPrompt && (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            style={{ padding: '4px 12px', fontSize: 11.5 }}
+                            onClick={() => void onSaveSuggestedPrompt(`${diagnosis.agent_id}-autofix`, diagnosis.suggested_system_prompt!)}
+                          >
+                            ↗ {lang === 'zh' ? '存入 Prompt 版本库并去调试' : 'Save & Open Playground'}
+                          </button>
+                        )}
+                      </div>
+                      <pre className="mono" style={{ margin: 0, fontSize: 11.5, whiteSpace: 'pre-wrap', color: 'var(--ink-secondary)', maxHeight: 130, overflowY: 'auto' }}>
+                        {diagnosis.suggested_system_prompt}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               )}
 

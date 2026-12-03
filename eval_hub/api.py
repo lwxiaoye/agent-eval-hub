@@ -80,6 +80,12 @@ class DatasetRawImportRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+class LlmSettingsUpdate(BaseModel):
+    api_base: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or Settings.from_env()
     db = Database(cfg.database_url)
@@ -942,7 +948,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             error=out.error,
         ).model_dump(mode="json")
 
-    # ------------------------- Eval Agent -------------------------
+    # ------------------------- Eval Agent & LLM Settings -------------------------
+    @app.get("/api/settings/llm", dependencies=[Depends(require_viewer)])
+    async def get_llm_settings():
+        return eval_agent.get_status()
+
+    @app.put("/api/settings/llm", dependencies=[Depends(require_admin)])
+    async def update_llm_settings(payload: LlmSettingsUpdate):
+        st = eval_agent.update_config(
+            api_base=payload.api_base,
+            api_key=payload.api_key,
+            model=payload.model,
+        )
+        # Keep BinaryLLMJudge in sync with live runtime config
+        judge.api_base = eval_agent.api_base
+        judge.api_key = eval_agent.api_key
+        judge.model = eval_agent.model
+        return st
+
     @app.post("/api/eval-agent/generate-cases", dependencies=[Depends(require_admin)])
     async def eval_agent_generate(payload: EvalAgentGenerateRequest):
         ds = await eval_agent.synthesize_dataset(payload)
@@ -953,7 +976,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run = repo.get_run(run_id, include_results=True)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        return eval_agent.diagnose_run(run)
+        return await eval_agent.diagnose_run(run)
 
     return app
 

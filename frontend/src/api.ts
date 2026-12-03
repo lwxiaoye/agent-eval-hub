@@ -13,6 +13,7 @@ import type {
   IngestedTraceInfo,
   JudgeScoreType,
   JudgeTemplateInfo,
+  LlmSettingsInfo,
   MatrixCompareResponse,
   OnlineEvalRuleInfo,
   OtlpAnalyticsResponse,
@@ -91,8 +92,11 @@ export const evalApi = {
       method: 'POST',
       body: JSON.stringify({ agent_id: agentId, bound }),
     }),
-  generateCases: (payload: { agent_id: string; focus: string; count: number }) =>
+  generateCases: (payload: { agent_id: string; focus: string; count: number; source_text?: string }) =>
     request<DatasetInfo>('/api/eval-agent/generate-cases', { method: 'POST', body: JSON.stringify(payload) }),
+  getLlmSettings: () => request<LlmSettingsInfo>('/api/settings/llm'),
+  updateLlmSettings: (payload: { api_base?: string; api_key?: string; model?: string }) =>
+    request<LlmSettingsInfo>('/api/settings/llm', { method: 'PUT', body: JSON.stringify(payload) }),
 
   listRuns: (agentId?: string, limit = 50) => {
     const qs = new URLSearchParams({ limit: String(limit) });

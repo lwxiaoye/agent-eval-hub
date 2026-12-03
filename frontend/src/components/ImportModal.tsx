@@ -1,7 +1,7 @@
-import { useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { evalApi } from '../api';
 import { tr } from '../i18n';
-import type { AgentItem, DatasetInfo, LangMode, ToastKind } from '../types';
+import type { AgentItem, DatasetInfo, LangMode, LlmSettingsInfo, ToastKind } from '../types';
 
 interface ImportModalProps {
   lang: LangMode;
@@ -34,8 +34,43 @@ export function ImportModal({
   );
   const [aiCount, setAiCount] = useState(4);
   const [aiFocus, setAiFocus] = useState(lang === 'zh' ? '知识召回 + 权限隔离 + 审批防线' : 'RAG + ACL + Approval');
+  const [aiSourceText, setAiSourceText] = useState('');
+  const [llmInfo, setLlmInfo] = useState<LlmSettingsInfo | null>(null);
+  const [showLlmCfg, setShowLlmCfg] = useState(false);
+  const [cfgBase, setCfgBase] = useState('');
+  const [cfgModel, setCfgModel] = useState('');
+  const [cfgKey, setCfgKey] = useState('');
   const [busy, setBusy] = useState(false);
   const backdropDownRef = useRef(false);
+
+  useEffect(() => {
+    if (tab === 'ai') {
+      evalApi
+        .getLlmSettings()
+        .then((st) => {
+          setLlmInfo(st);
+          setCfgBase(st.api_base || 'https://api.deepseek.com/v1');
+          setCfgModel(st.model || 'deepseek-flash');
+        })
+        .catch(() => setLlmInfo(null));
+    }
+  }, [tab]);
+
+  const handleSaveLlmCfg = async () => {
+    try {
+      const updated = await evalApi.updateLlmSettings({
+        api_base: cfgBase.trim(),
+        model: cfgModel.trim(),
+        api_key: cfgKey.trim() || undefined,
+      });
+      setLlmInfo(updated);
+      setCfgKey('');
+      setShowLlmCfg(false);
+      onToast(lang === 'zh' ? `已切换 Eval Agent 模型：${updated.model}` : `Updated LLM: ${updated.model}`, 'success');
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    }
+  };
 
   const fillSample = () => {
     setFilename('sample.json');
@@ -122,10 +157,23 @@ export function ImportModal({
     if (!activeAgent) return;
     setBusy(true);
     try {
-      await evalApi.generateCases({ agent_id: activeAgent.id, focus: aiFocus.trim() || 'ACL + Quality', count: aiCount });
+      const created = await evalApi.generateCases({
+        agent_id: activeAgent.id,
+        focus: aiFocus.trim() || 'ACL + Quality',
+        count: aiCount,
+        source_text: aiSourceText.trim() || undefined,
+      });
       onClose();
       await onDone(true);
-      onToast(lang === 'zh' ? `Eval Agent 已生成 ${aiCount} 题并入库` : `Generated ${aiCount} cases`, 'success');
+      const isRealLlm = created.tags?.some((t) => t.startsWith('LLM:'));
+      onToast(
+        lang === 'zh'
+          ? isRealLlm
+            ? `Eval Agent（${llmInfo?.model || 'LLM'}）已实时生成 ${created.case_count} 题并入库`
+            : `Eval Agent（离线模板兜底）已生成 ${created.case_count} 题并入库`
+          : `Generated ${created.case_count} cases`,
+        'success',
+      );
     } catch (e) {
       onToast((e as Error).message, 'error');
     } finally {
@@ -263,10 +311,61 @@ export function ImportModal({
 
           {tab === 'ai' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
-              <div style={{ padding: '13px 15px', borderRadius: 12, background: 'var(--slate-indigo-soft)', color: 'var(--slate-indigo)', fontSize: 12.5 }}>
+              <div style={{ padding: '12px 15px', borderRadius: 12, background: llmInfo?.configured ? 'var(--jade-soft)' : 'var(--bg-subtle)', border: '1px solid var(--border-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                  <span className="dot" style={{ background: llmInfo?.configured ? 'var(--jade)' : 'var(--ink-muted)' }} />
+                  <strong style={{ color: llmInfo?.configured ? 'var(--jade)' : 'var(--ink-secondary)' }}>
+                    {llmInfo?.configured
+                      ? lang === 'zh'
+                        ? `真实智能体已就绪 · ${llmInfo.model}`
+                        : `Live LLM Agent · ${llmInfo.model}`
+                      : lang === 'zh'
+                        ? '当前为离线模板兜底模式（未配置 API Key）'
+                        : 'Offline Template Fallback (No API Key)'}
+                  </strong>
+                  {llmInfo?.api_key_masked && (
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                      {llmInfo.api_key_masked}
+                    </span>
+                  )}
+                </div>
+                <button type="button" className="btn-ghost" style={{ padding: '3px 10px', fontSize: 11.5 }} onClick={() => setShowLlmCfg((v) => !v)}>
+                  {showLlmCfg ? (lang === 'zh' ? '收起配置' : 'Hide') : lang === 'zh' ? '模型配置' : 'LLM Config'}
+                </button>
+              </div>
+
+              {showLlmCfg && (
+                <div style={{ padding: '12px 14px', borderRadius: 12, background: 'var(--bg-subtle)', border: '1px solid var(--border-strong)', display: 'flex', flexDirection: 'column', gap: 9 }}>
+                  <div className="grid-2" style={{ gap: 10 }}>
+                    <div>
+                      <label className="field-label">API Base URL</label>
+                      <input className="input mono" style={{ background: 'var(--bg-card)', fontSize: 12 }} value={cfgBase} onChange={(e) => setCfgBase(e.target.value)} placeholder="https://api.deepseek.com/v1" />
+                    </div>
+                    <div>
+                      <label className="field-label">Model</label>
+                      <input className="input mono" style={{ background: 'var(--bg-card)', fontSize: 12 }} value={cfgModel} onChange={(e) => setCfgModel(e.target.value)} placeholder="deepseek-flash" />
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      className="input mono"
+                      type="password"
+                      style={{ background: 'var(--bg-card)', fontSize: 12 }}
+                      value={cfgKey}
+                      onChange={(e) => setCfgKey(e.target.value)}
+                      placeholder={llmInfo?.api_key_masked ? `已配置 ${llmInfo.api_key_masked}，留空保持不变` : 'sk-...'}
+                    />
+                    <button type="button" className="btn-primary" style={{ padding: '0 14px', fontSize: 12 }} onClick={() => void handleSaveLlmCfg()}>
+                      {lang === 'zh' ? '保存模型' : 'Save'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div style={{ padding: '11px 14px', borderRadius: 12, background: 'var(--slate-indigo-soft)', color: 'var(--slate-indigo)', fontSize: 12.5 }}>
                 {lang === 'zh'
-                  ? `Eval Agent 将针对「${activeAgent?.name ?? ''}」自动合成事实召回、越权边界与审批防线测试题并持久化入库。`
-                  : `Eval Agent synthesizes boundary & quality suites for "${activeAgent?.name ?? ''}".`}
+                  ? `Eval Agent 将针对「${activeAgent?.name ?? ''}」自动执行 3 步工作流：① 读取历史错题与业务背景 → ② 规划薄弱点与攻击面 → ③ 合成并自检断言入库。`
+                  : `Eval Agent runs a 3-step pipeline for "${activeAgent?.name ?? ''}": analyze history → plan weaknesses → synthesize & harden assertions.`}
               </div>
               <div className="grid-2" style={{ gap: 12 }}>
                 <div>
@@ -278,13 +377,34 @@ export function ImportModal({
                   <input className="input" value={aiFocus} onChange={(e) => setAiFocus(e.target.value)} />
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn-ghost" onClick={onClose}>
-                  {lang === 'zh' ? '取消' : 'Cancel'}
-                </button>
-                <button type="button" className="btn-primary" disabled={busy} onClick={commitAiGen}>
-                  {lang === 'zh' ? '生成并写入评测集' : 'Synthesize & Save'}
-                </button>
+              <div>
+                <label className="field-label">
+                  {lang === 'zh' ? '业务文档 / System Prompt / 补充规则（可选，贴入后出题更贴合真实业务）' : 'Business Docs / System Prompt (Optional)'}
+                </label>
+                <textarea
+                  className="textarea"
+                  rows={3}
+                  value={aiSourceText}
+                  onChange={(e) => setAiSourceText(e.target.value)}
+                  placeholder={lang === 'zh' ? '例如：粘贴退款 SOP、权限红线、或该 Agent 的业务说明...' : 'Paste SOP, policy rules, or agent context...'}
+                />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                  {busy
+                    ? lang === 'zh'
+                      ? '⏳ Eval Agent 正在多步规划并自检断言（约 5~15 秒）...'
+                      : '⏳ Running 3-step LLM synthesis...'
+                    : ''}
+                </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn-ghost" onClick={onClose}>
+                    {lang === 'zh' ? '取消' : 'Cancel'}
+                  </button>
+                  <button type="button" className="btn-primary" disabled={busy} onClick={commitAiGen}>
+                    {busy ? (lang === 'zh' ? '智能体思考生成中...' : 'Generating...') : lang === 'zh' ? '生成并写入评测集' : 'Synthesize & Save'}
+                  </button>
+                </div>
               </div>
             </div>
           )}
