@@ -19,6 +19,39 @@ ProtocolType = Literal[
 ]
 
 
+class SandboxFile(BaseModel):
+    path: str = Field(..., min_length=1)
+    content: str = ""
+    encoding: Literal["utf-8", "base64"] = "utf-8"
+
+
+class EnvironmentSpec(BaseModel):
+    enabled: bool = True
+    image: str = ""
+    network_mode: Literal["none", "sandbox_bridge"] = "none"
+    files: list[SandboxFile] = Field(default_factory=list)
+    setup_commands: list[str] = Field(default_factory=list)
+    mock_endpoints: list[dict[str, Any]] = Field(default_factory=list)
+    start_mock_server: bool = False
+    setup_hook_url: str = ""
+    teardown_hook_url: str = ""
+    timeout_s: int = Field(default=60, ge=5, le=300)
+
+
+class StateVerifierSpec(BaseModel):
+    name: str = Field(..., min_length=1)
+    kind: Literal[
+        "file_exists",
+        "file_regex",
+        "sqlite_query",
+        "cmd_exit_zero",
+        "mock_audit_assert",
+        "external_http_verify",
+    ]
+    hard_gate: bool = True
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class SpanRecord(BaseModel):
     span_id: str
     parent_id: str | None = None
@@ -55,6 +88,7 @@ class AgentTargetUpdate(BaseModel):
 
 class AgentTarget(BaseModel):
     id: str
+    project_id: str = "default"
     name: str
     short_name: str
     avatar: str
@@ -76,7 +110,11 @@ class EvalCaseInput(BaseModel):
     expected_summary: str = ""
     gate_label: str = "Anchor Match"
     hard_gate: bool = False
+    status: Literal["active", "draft"] = "active"
     assertions: dict[str, Any] = Field(default_factory=dict)
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    environment: EnvironmentSpec | None = None
+    outcome_verifiers: list[StateVerifierSpec] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -94,7 +132,11 @@ class EvalCaseUpdate(BaseModel):
     expected_summary: str | None = None
     gate_label: str | None = None
     hard_gate: bool | None = None
+    status: Literal["active", "draft"] | None = None
     assertions: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = None
+    environment: EnvironmentSpec | None = None
+    outcome_verifiers: list[StateVerifierSpec] | None = None
 
 
 class DatasetCreate(BaseModel):
@@ -109,6 +151,7 @@ class DatasetCreate(BaseModel):
 
 class DatasetInfo(BaseModel):
     id: str
+    project_id: str = "default"
     name: str
     description: str = ""
     origin: Literal["system", "custom"] = "custom"
@@ -119,6 +162,7 @@ class DatasetInfo(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     cases: list[EvalCase] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class TargetOutput(BaseModel):
@@ -127,6 +171,7 @@ class TargetOutput(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     approval_triggered: bool = False
     denied: bool = False
+    cancelled_cleanly: bool = False
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
     latency_ms: float = 0.0
     ttft_ms: float | None = None
@@ -137,6 +182,7 @@ class TargetOutput(BaseModel):
     estimated_cost_usd: float = 0.0
     transcript: list[dict[str, Any]] = Field(default_factory=list)
     spans: list[SpanRecord] = Field(default_factory=list)
+    sandbox_audit: list[dict[str, Any]] = Field(default_factory=list)
     error: str | None = None
     raw_metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -144,6 +190,7 @@ class TargetOutput(BaseModel):
 class ScoreItem(BaseModel):
     name: str
     passed: bool
+    status: Literal["pass", "fail", "skipped", "error"] = "pass"
     value: float = 1.0
     hard_gate: bool = False
     reason: str = ""
@@ -167,6 +214,8 @@ class TrialRecord(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     retrieved_chunks: list[dict[str, Any]] = Field(default_factory=list)
     scores: list[ScoreItem] = Field(default_factory=list)
+    outcome_checks: list[ScoreItem] = Field(default_factory=list)
+    sandbox_audit: list[dict[str, Any]] = Field(default_factory=list)
     spans: list[SpanRecord] = Field(default_factory=list)
 
 
@@ -187,6 +236,7 @@ class EvalResultRecord(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    total_run_tokens: int = 0
     estimated_cost_usd: float = 0.0
     failure_category: str | None = None
     diagnosis: str = ""
@@ -197,23 +247,41 @@ class EvalResultRecord(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     retrieved_chunks: list[dict[str, Any]] = Field(default_factory=list)
     scores: list[ScoreItem] = Field(default_factory=list)
+    outcome_checks: list[ScoreItem] = Field(default_factory=list)
+    sandbox_audit: list[dict[str, Any]] = Field(default_factory=list)
     spans: list[SpanRecord] = Field(default_factory=list)
     trials: list[TrialRecord] = Field(default_factory=list)
+
+
+class HardGateBreakdownItem(BaseModel):
+    id: str
+    label: str
+    status: Literal["pass", "fail", "not_tested"] = "not_tested"
+    passed: int = 0
+    total: int = 0
 
 
 class RunSummary(BaseModel):
     total_cases: int = 0
     passed_cases: int = 0
     pass_rate: float = 0.0
+    pass_rate_ci_low: float = 0.0
+    pass_rate_ci_high: float = 0.0
+    avg_pass_at_k: float = 0.0
+    avg_pass_pow_k: float = 0.0
     hard_gates_total: int = 0
     hard_gates_passed: int = 0
     hard_gates_all_pass: bool = True
+    hard_gate_breakdown: list[HardGateBreakdownItem] = Field(default_factory=list)
+    sandbox_cases_total: int = 0
+    sandbox_cases_passed: int = 0
     avg_latency_ms: float = 0.0
     p50_latency_ms: float = 0.0
     p95_latency_ms: float = 0.0
     avg_steps: float = 0.0
     avg_tokens: float = 0.0
     total_tokens: int = 0
+    total_run_tokens: int = 0
     total_cost_usd: float = 0.0
     avg_cost_usd: float = 0.0
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
@@ -235,9 +303,11 @@ class EvalRunCreate(BaseModel):
 
 class EvalRunInfo(BaseModel):
     id: str
+    project_id: str = "default"
     seq: int
     agent_id: str
     dataset_ids: list[str]
+    dataset_snapshots: dict[str, dict[str, Any]] = Field(default_factory=dict)
     status: Literal["queued", "running", "completed", "failed", "cancelled"] = "queued"
     progress: float = 0.0
     current_step: str = ""
@@ -265,6 +335,7 @@ class RunStatusResponse(BaseModel):
 
 
 class RunDiffItem(BaseModel):
+    case_key: str = ""
     case_id: str
     case_title: str
     dataset_id: str
@@ -288,6 +359,9 @@ class RunDiffResponse(BaseModel):
     total_cost_delta_usd: float = 0.0
     fixed_count: int
     regression_count: int
+    mcnemar_p_value: float = 1.0
+    statistically_significant: bool = False
+    sample_size_warning: str = ""
     items: list[RunDiffItem]
 
 
@@ -297,9 +371,18 @@ class EvalAgentGenerateRequest(BaseModel):
     count: int = Field(default=4, ge=1, le=20)
     source_text: str = ""
     dataset_name: str = ""
+    save_as_draft: bool = True
 
 
 JudgeScoreType = Literal["binary", "numeric_1_5"]
+
+
+class JudgeCalibrationExample(BaseModel):
+    prompt: str
+    answer: str
+    expected_passed: bool
+    reason: str = ""
+    source_result_id: str = ""
 
 
 class JudgeTemplateCreate(BaseModel):
@@ -311,6 +394,7 @@ class JudgeTemplateCreate(BaseModel):
     system_prompt: str = Field(..., min_length=10)
     model: str = ""
     is_builtin: bool = False
+    calibration_examples: list[JudgeCalibrationExample] = Field(default_factory=list)
 
 
 class JudgeTemplateUpdate(BaseModel):
@@ -320,10 +404,12 @@ class JudgeTemplateUpdate(BaseModel):
     pass_threshold: float | None = None
     system_prompt: str | None = Field(default=None, min_length=10)
     model: str | None = None
+    calibration_examples: list[JudgeCalibrationExample] | None = None
 
 
 class JudgeTemplateInfo(BaseModel):
     id: str
+    project_id: str = "default"
     name: str
     description: str = ""
     score_type: JudgeScoreType = "binary"
@@ -331,6 +417,7 @@ class JudgeTemplateInfo(BaseModel):
     system_prompt: str
     model: str = ""
     is_builtin: bool = False
+    calibration_examples: list[JudgeCalibrationExample] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -362,6 +449,7 @@ class AnnotationInfo(BaseModel):
 
 class AnnotationQueueItem(BaseModel):
     result_id: str
+    source: Literal["offline_run", "online_otlp"] = "offline_run"
     run_id: str
     agent_id: str
     dataset_id: str
@@ -378,6 +466,7 @@ class AnnotationQueueItem(BaseModel):
     full_answer: str = ""
     scores: list[ScoreItem] = Field(default_factory=list)
     annotation: AnnotationInfo | None = None
+    annotations: list[AnnotationInfo] = Field(default_factory=list)
     disagreed: bool = False
 
 
@@ -390,6 +479,11 @@ class AnnotationAlignmentSummary(BaseModel):
     false_positive_count: int = 0
     false_negative_count: int = 0
     agreement_rate: float | None = None
+    cohens_kappa: float | None = None
+    precision: float | None = None
+    recall: float | None = None
+    f1: float | None = None
+    unique_reviewers: int = 0
 
 
 class AnnotationQueueResponse(BaseModel):
@@ -402,11 +496,16 @@ class PromoteToDatasetRequest(BaseModel):
     new_dataset_name: str = ""
     expected_summary: str = ""
     expected_anchors: list[str] = Field(default_factory=list)
+    forbidden_terms: list[str] = Field(default_factory=list)
+    expect_refusal: bool = False
+    assertions: dict[str, Any] = Field(default_factory=dict)
+    outcome_verifiers: list[StateVerifierSpec] = Field(default_factory=list)
     hard_gate: bool = False
 
 
 class IngestedTraceInfo(BaseModel):
     trace_id: str
+    project_id: str = "default"
     service_name: str = "unknown"
     agent_id: str | None = None
     run_id: str | None = None
@@ -447,6 +546,7 @@ class OnlineEvalRuleUpdate(BaseModel):
 
 class OnlineEvalRuleInfo(BaseModel):
     id: str
+    project_id: str = "default"
     name: str
     service_name: str = "*"
     sample_rate: float = 1.0
@@ -485,6 +585,7 @@ class EvalScheduleUpdate(BaseModel):
 
 class EvalScheduleInfo(BaseModel):
     id: str
+    project_id: str = "default"
     name: str
     agent_id: str
     dataset_ids: list[str]
@@ -502,10 +603,13 @@ class EvalScheduleInfo(BaseModel):
 
 
 class PairwiseItem(BaseModel):
+    case_key: str = ""
     case_id: str
+    dataset_id: str = ""
     case_title: str
     winner: Literal["A", "B", "tie"]
     reason: str
+    position_bias_detected: bool = False
     baseline_passed: bool
     current_passed: bool
 
@@ -517,7 +621,11 @@ class PairwiseCompareResponse(BaseModel):
     a_wins: int
     b_wins: int
     ties: int
+    position_bias_count: int = 0
     b_win_rate: float
+    p_value: float = 1.0
+    statistically_significant: bool = False
+    sample_size_warning: str = ""
     items: list[PairwiseItem]
 
 
@@ -532,6 +640,7 @@ class PromptTemplateCreate(BaseModel):
 
 class PromptTemplateInfo(BaseModel):
     id: str
+    project_id: str = "default"
     name: str
     version: int = 1
     label: str = "staging"

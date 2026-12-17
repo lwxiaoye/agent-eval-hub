@@ -41,6 +41,18 @@ export function PromptPlaygroundPanel({
     void loadPrompts();
   }, [loadPrompts]);
 
+  useEffect(() => {
+    if (agents.length > 0 && !agents.some((a) => a.id === pgAgentId)) {
+      setPgAgentId(agents[0].id);
+    }
+  }, [agents, pgAgentId]);
+
+  useEffect(() => {
+    if (datasets.length > 0 && !datasets.some((d) => d.id === pgDatasetId)) {
+      setPgDatasetId(datasets[0].id);
+    }
+  }, [datasets, pgDatasetId]);
+
   const handleSavePrompt = async () => {
     if (!pgName.trim() || !pgSystem.trim()) return;
     try {

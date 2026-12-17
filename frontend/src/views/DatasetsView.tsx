@@ -10,6 +10,8 @@ interface DatasetsViewProps {
   onInspectSuite: (ds: DatasetInfo) => void;
   onBindSuite: (datasetId: string) => void;
   onRunSuite: (datasetId: string) => void;
+  onCloneSuite?: (ds: DatasetInfo) => void;
+  onDeleteSuite?: (ds: DatasetInfo) => void;
 }
 
 export function DatasetsView({
@@ -20,6 +22,8 @@ export function DatasetsView({
   onInspectSuite,
   onBindSuite,
   onRunSuite,
+  onCloneSuite,
+  onDeleteSuite,
 }: DatasetsViewProps) {
   const [filter, setFilter] = useState<'all' | 'system' | 'custom' | 'bound'>('all');
 
@@ -78,6 +82,7 @@ export function DatasetsView({
         {filtered.map((ds, i) => {
           const isSys = ds.origin === 'system';
           const isBound = Boolean(activeAgent && ds.bound_agent_ids.includes(activeAgent.id));
+          const hasSandbox = (ds.cases || []).some((c) => Boolean(c.environment) || (c.outcome_verifiers?.length ?? 0) > 0);
           return (
             <div key={ds.id} className={`card anim-in d${(i % 4) + 1}`} style={{ padding: '20px 22px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 14 }}>
               <div>
@@ -86,6 +91,11 @@ export function DatasetsView({
                     <span className={`chip ${isSys ? 'chip-indigo' : 'chip-jade'}`}>
                       {isSys ? tr(lang, 'badgeSystem') : tr(lang, 'badgeCustom')}
                     </span>
+                    {hasSandbox && (
+                      <span className="chip chip-teal mono" style={{ fontSize: 10.5 }}>
+                        Sandbox
+                      </span>
+                    )}
                     {isBound && <span className="chip chip-teal">{lang === 'zh' ? '已绑定当前 Agent' : 'Bound'}</span>}
                   </div>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
@@ -123,9 +133,21 @@ export function DatasetsView({
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 10, borderTop: '1px solid var(--border-soft)', flexWrap: 'wrap' }}>
-                <button type="button" className="btn-ghost" style={{ fontSize: 12, padding: '6px 11px' }} onClick={() => onInspectSuite(ds)}>
-                  {tr(lang, 'viewCases')} ({ds.case_count})
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <button type="button" className="btn-ghost" style={{ fontSize: 12, padding: '6px 11px' }} onClick={() => onInspectSuite(ds)}>
+                    {tr(lang, 'viewCases')} ({ds.case_count})
+                  </button>
+                  {onCloneSuite && (
+                    <button type="button" className="btn-ghost" style={{ fontSize: 12, padding: '6px 9px' }} onClick={() => onCloneSuite(ds)}>
+                      {lang === 'zh' ? '克隆' : 'Clone'}
+                    </button>
+                  )}
+                  {!isSys && onDeleteSuite && (
+                    <button type="button" className="btn-ghost" style={{ fontSize: 12, padding: '6px 9px', color: 'var(--rose)' }} onClick={() => onDeleteSuite(ds)}>
+                      {lang === 'zh' ? '删除' : 'Del'}
+                    </button>
+                  )}
+                </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                   {activeAgent && !isBound && (
                     <button type="button" className="btn-ghost" style={{ fontSize: 12, padding: '6px 11px', color: 'var(--slate-indigo)' }} onClick={() => onBindSuite(ds.id)}>

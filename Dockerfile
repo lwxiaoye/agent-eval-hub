@@ -15,11 +15,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
+COPY pyproject.toml /app/pyproject.toml
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY eval_hub /app/eval_hub
 COPY scripts /app/scripts
 COPY examples /app/examples
+COPY alembic.ini /app/alembic.ini
+COPY alembic /app/alembic
+COPY sandbox /app/sandbox
 COPY --from=frontend-builder /build/dist /app/frontend/dist
 
 EXPOSE 8090

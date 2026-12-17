@@ -1,76 +1,21 @@
 from __future__ import annotations
 
-import csv
-import io
-import json
-import uuid
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
-from ..db import (
-    AgentTargetRow,
-    AnnotationRow,
-    Database,
-    DatasetBindingRow,
-    DatasetRow,
-    DatasetSnapshotRow,
-    EvalCaseRow,
-    EvalResultRow,
-    EvalRunRow,
-    EvalScheduleRow,
-    IngestedTraceRow,
-    JudgeTemplateRow,
-    OnlineEvalRuleRow,
-    ProjectRow,
-    PromptTemplateRow,
-)
-from ..pricing import estimate_cost_usd
-from ._helpers import _short_id, _utc_now
+from ..db import AgentTargetRow, EvalResultRow, EvalRunRow
 from ..schemas import (
-    AgentTarget,
-    AgentTargetCreate,
-    AgentTargetUpdate,
-    AnnotationAlignmentSummary,
-    AnnotationCreate,
-    AnnotationInfo,
-    AnnotationQueueItem,
-    AnnotationQueueResponse,
-    DatasetCreate,
-    DatasetInfo,
-    EvalCase,
-    EvalCaseInput,
-    EvalCaseUpdate,
     EvalResultRecord,
     EvalRunInfo,
-    EvalScheduleCreate,
-    EvalScheduleInfo,
-    EvalScheduleUpdate,
-    IngestedTraceInfo,
-    JudgeTemplateCreate,
-    JudgeTemplateInfo,
-    JudgeTemplateUpdate,
-    OnlineEvalRuleCreate,
-    OnlineEvalRuleInfo,
-    OnlineEvalRuleUpdate,
-    ProjectCreate,
-    ProjectInfo,
-    PromoteToDatasetRequest,
-    PromptTemplateCreate,
-    PromptTemplateInfo,
     RunDiffItem,
     RunDiffResponse,
     RunStatusResponse,
     RunSummary,
-    ScoreItem,
-    SpanRecord,
-    TrialRecord,
 )
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+from ..stats import mcnemar_p_value
+from ._helpers import _case_key, _short_id, _utc_now
 
 
 class RunsRepoMixin:
@@ -91,38 +36,57 @@ class RunsRepoMixin:
         baseline_run_id: str | None = None,
         label: str = "",
         status: str = "queued",
+        project_id: str | None = None,
     ) -> EvalRunInfo:
-        run_id = _short_id("run")
-        seq = self.next_run_seq(agent_id)
-        with self.db.session() as s:
-            if baseline_run_id is None:
-                prev = s.scalar(
-                    select(EvalRunRow.id)
-                    .where(EvalRunRow.agent_id == agent_id, EvalRunRow.status == "completed")
-                    .order_by(EvalRunRow.seq.desc())
-                    .limit(1)
+        snapshots: dict[str, dict[str, Any]] = {}
+        for ds_id in dataset_ids:
+            ref = self.get_latest_snapshot_ref(ds_id)
+            if ref:
+                snapshots[ds_id] = ref
+
+        # Retry on concurrent unique(agent_id, seq) collision
+        for _attempt in range(5):
+            run_id = _short_id("run")
+            with self.db.session() as s:
+                ag = s.get(AgentTargetRow, agent_id)
+                eff_project = project_id or (ag.project_id if ag else "default") or "default"
+                max_seq = s.scalar(select(func.max(EvalRunRow.seq)).where(EvalRunRow.agent_id == agent_id))
+                seq = int(max_seq or 0) + 1
+                base_id = baseline_run_id
+                if base_id is None:
+                    base_id = s.scalar(
+                        select(EvalRunRow.id)
+                        .where(EvalRunRow.agent_id == agent_id, EvalRunRow.status == "completed")
+                        .order_by(EvalRunRow.seq.desc())
+                        .limit(1)
+                    )
+                row = EvalRunRow(
+                    id=run_id,
+                    project_id=eff_project,
+                    seq=seq,
+                    agent_id=agent_id,
+                    dataset_ids=list(dataset_ids),
+                    dataset_snapshots=snapshots,
+                    status=status,
+                    progress=0.0,
+                    current_step="Queued",
+                    repeat_k=repeat_k,
+                    grader_mode=grader_mode,
+                    judge_template_ids=list(judge_template_ids or []),
+                    baseline_run_id=base_id,
+                    label=label or f"Run #{seq:02d}",
+                    summary=RunSummary().model_dump(),
+                    created_at=_utc_now(),
                 )
-                baseline_run_id = prev
-            row = EvalRunRow(
-                id=run_id,
-                seq=seq,
-                agent_id=agent_id,
-                dataset_ids=list(dataset_ids),
-                status=status,
-                progress=0.0,
-                current_step="Queued",
-                repeat_k=repeat_k,
-                grader_mode=grader_mode,
-                judge_template_ids=list(judge_template_ids or []),
-                baseline_run_id=baseline_run_id,
-                label=label or f"Run #{seq:02d}",
-                summary=RunSummary().model_dump(),
-                created_at=_utc_now(),
-            )
-            s.add(row)
-            s.commit()
-            s.refresh(row)
-            return self._to_run(row, [])
+                s.add(row)
+                try:
+                    s.commit()
+                    s.refresh(row)
+                    return self._to_run(row, [])
+                except IntegrityError:
+                    s.rollback()
+                    continue
+        raise RuntimeError(f"Failed to allocate unique run seq for agent '{agent_id}' after retries")
 
     def update_run_progress(
         self,
@@ -201,6 +165,7 @@ class RunsRepoMixin:
                     prompt_tokens=result.prompt_tokens,
                     completion_tokens=result.completion_tokens,
                     total_tokens=result.total_tokens,
+                    total_run_tokens=result.total_run_tokens or result.total_tokens,
                     estimated_cost_usd=result.estimated_cost_usd,
                     failure_category=result.failure_category,
                     diagnosis=result.diagnosis,
@@ -211,18 +176,29 @@ class RunsRepoMixin:
                     tool_calls=list(result.tool_calls),
                     retrieved_chunks=list(result.retrieved_chunks),
                     scores=[sc.model_dump() for sc in result.scores],
+                    outcome_checks=[oc.model_dump() for oc in result.outcome_checks],
+                    sandbox_audit=list(result.sandbox_audit),
                     spans=[sp.model_dump() for sp in result.spans],
                     trials=[tr.model_dump() for tr in result.trials],
                 )
             )
             s.commit()
 
-    def list_runs(self, *, agent_id: str | None = None, limit: int = 20) -> list[EvalRunInfo]:
+    def list_runs(
+        self,
+        *,
+        agent_id: str | None = None,
+        project_id: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[EvalRunInfo]:
         with self.db.session() as s:
-            stmt = select(EvalRunRow).order_by(EvalRunRow.created_at.desc(), EvalRunRow.seq.desc()).limit(limit)
+            stmt = select(EvalRunRow).order_by(EvalRunRow.created_at.desc(), EvalRunRow.seq.desc())
             if agent_id:
                 stmt = stmt.where(EvalRunRow.agent_id == agent_id)
-            rows = s.scalars(stmt).all()
+            if project_id:
+                stmt = stmt.where(EvalRunRow.project_id == project_id)
+            rows = s.scalars(stmt.offset(max(0, offset)).limit(max(1, min(200, limit)))).all()
             return [self._to_run(r, []) for r in rows]
 
     def get_run(self, run_id: str, *, include_results: bool = True) -> EvalRunInfo | None:
@@ -242,12 +218,15 @@ class RunsRepoMixin:
         if base is None or cur is None:
             return None
 
-        base_map = {r.case_id: r for r in base.results}
+        # Key by composite (dataset_id, case_id) to avoid cross-suite collisions
+        base_map = {_case_key(r.dataset_id, r.case_id): r for r in base.results}
         items: list[RunDiffItem] = []
         fixed = 0
         regressed = 0
+        paired = 0
         for r in cur.results:
-            b = base_map.get(r.case_id)
+            ckey = _case_key(r.dataset_id, r.case_id)
+            b = base_map.get(ckey)
             if b is None:
                 delta = "new"
                 lat_d = 0.0
@@ -255,6 +234,7 @@ class RunsRepoMixin:
                 cost_d = 0.0
                 base_ok = None
             else:
+                paired += 1
                 base_ok = b.passed
                 lat_d = round(r.latency_ms - b.latency_ms, 1)
                 tok_d = r.total_tokens - b.total_tokens
@@ -271,6 +251,7 @@ class RunsRepoMixin:
                     delta = "still_fail"
             items.append(
                 RunDiffItem(
+                    case_key=ckey,
                     case_id=r.case_id,
                     case_title=r.case_title,
                     dataset_id=r.dataset_id,
@@ -286,6 +267,12 @@ class RunsRepoMixin:
                     current_diagnosis=r.diagnosis,
                 )
             )
+
+        p_val = mcnemar_p_value(fixed, regressed)
+        sig = (fixed + regressed) > 0 and p_val < 0.05
+        warning = ""
+        if paired < 20:
+            warning = f"配对样本仅 {paired} 题（< 20），通过率波动可能受随机噪声影响（McNemar p={p_val:.4f}）"
         return RunDiffResponse(
             baseline_run_id=baseline_run_id,
             current_run_id=current_run_id,
@@ -294,6 +281,9 @@ class RunsRepoMixin:
             total_cost_delta_usd=round(cur.summary.total_cost_usd - base.summary.total_cost_usd, 6),
             fixed_count=fixed,
             regression_count=regressed,
+            mcnemar_p_value=p_val,
+            statistically_significant=sig,
+            sample_size_warning=warning,
             items=items,
         )
 
@@ -305,7 +295,7 @@ class RunsRepoMixin:
         for res in run.results:
             spans = [
                 {
-                    "traceId": f"{run.id}-{res.case_id}",
+                    "traceId": f"{run.id}-{res.dataset_id}-{res.case_id}",
                     "spanId": sp.span_id,
                     "parentSpanId": sp.parent_id or "",
                     "name": sp.name,
@@ -324,6 +314,7 @@ class RunsRepoMixin:
                             "service.name": "agent-eval-hub",
                             "eval.run_id": run.id,
                             "eval.agent_id": run.agent_id,
+                            "eval.dataset_id": res.dataset_id,
                             "eval.case_id": res.case_id,
                             "eval.passed": res.passed,
                         }
@@ -332,4 +323,3 @@ class RunsRepoMixin:
                 }
             )
         return {"resourceSpans": resource_spans}
-

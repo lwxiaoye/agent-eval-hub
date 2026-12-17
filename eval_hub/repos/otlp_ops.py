@@ -1,76 +1,37 @@
 from __future__ import annotations
 
-import csv
-import io
-import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from ..db import (
-    AgentTargetRow,
-    AnnotationRow,
-    Database,
-    DatasetBindingRow,
-    DatasetRow,
-    DatasetSnapshotRow,
-    EvalCaseRow,
     EvalResultRow,
-    EvalRunRow,
     EvalScheduleRow,
     IngestedTraceRow,
-    JudgeTemplateRow,
+    OnlineEvalEventRow,
     OnlineEvalRuleRow,
-    ProjectRow,
     PromptTemplateRow,
 )
 from ..pricing import estimate_cost_usd
-from ._helpers import _short_id, _utc_now
 from ..schemas import (
-    AgentTarget,
-    AgentTargetCreate,
-    AgentTargetUpdate,
-    AnnotationAlignmentSummary,
-    AnnotationCreate,
-    AnnotationInfo,
-    AnnotationQueueItem,
-    AnnotationQueueResponse,
-    DatasetCreate,
-    DatasetInfo,
-    EvalCase,
-    EvalCaseInput,
-    EvalCaseUpdate,
     EvalResultRecord,
     EvalRunInfo,
     EvalScheduleCreate,
     EvalScheduleInfo,
     EvalScheduleUpdate,
     IngestedTraceInfo,
-    JudgeTemplateCreate,
-    JudgeTemplateInfo,
-    JudgeTemplateUpdate,
     OnlineEvalRuleCreate,
     OnlineEvalRuleInfo,
     OnlineEvalRuleUpdate,
-    ProjectCreate,
-    ProjectInfo,
-    PromoteToDatasetRequest,
     PromptTemplateCreate,
     PromptTemplateInfo,
-    RunDiffItem,
-    RunDiffResponse,
-    RunStatusResponse,
-    RunSummary,
     ScoreItem,
     SpanRecord,
-    TrialRecord,
 )
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+from ._helpers import _as_utc, _case_key, _short_id, _utc_now
 
 
 class OtlpOpsRepoMixin:
@@ -102,10 +63,13 @@ class OtlpOpsRepoMixin:
     def _infer_span_kind(name: str, attrs: dict[str, Any], status: str) -> str:
         if status == "error":
             return "err"
+        explicit = str(attrs.get("eval.span_kind") or "").strip().lower()
+        if explicit in ("llm", "tool", "kb", "mem", "err", "other"):
+            return explicit
         low = name.lower()
         if any(k.startswith("gen_ai.") for k in attrs) or any(w in low for w in ("llm", "chat", "openai", "completion", "generate")):
             return "llm"
-        if any(w in low for w in ("tool", "mcp", "function", "exec")):
+        if any(w in low for w in ("tool", "mcp", "function", "exec", "sandbox")):
             return "tool"
         if any(w in low for w in ("retriev", "vector", "kb", "search", "acl", "rerank", "rag")):
             return "kb"
@@ -113,8 +77,75 @@ class OtlpOpsRepoMixin:
             return "mem"
         return "other"
 
-    def ingest_otlp_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Ingest standard OpenTelemetry OTLP/HTTP JSON traces and merge nested spans."""
+    @staticmethod
+    def _aggregate_spans(raw_span_dicts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, int, float, bool, str]:
+        """Recompute global relative start_ms, summed tokens, summed cost, error status across merged spans."""
+        ns_values = [
+            int(sp["attributes"]["_raw_start_ns"])
+            for sp in raw_span_dicts
+            if isinstance(sp.get("attributes"), dict) and sp["attributes"].get("_raw_start_ns") is not None
+        ]
+        global_min_ns = min(ns_values) if ns_values else None
+
+        normalized: list[dict[str, Any]] = []
+        total_p_tok = 0
+        total_c_tok = 0
+        total_tok = 0
+        total_cost = 0.0
+        has_err = False
+        root_name = ""
+
+        for sp in raw_span_dicts:
+            attrs = dict(sp.get("attributes") or {})
+            raw_start_ns = attrs.get("_raw_start_ns")
+            if raw_start_ns is not None and global_min_ns is not None:
+                start_ms = max(0.0, round((int(raw_start_ns) - global_min_ns) / 1_000_000.0, 2))
+            else:
+                start_ms = max(0.0, float(sp.get("start_ms") or 0.0))
+            dur_ms = max(0.0, float(sp.get("duration_ms") or 0.0))
+            status = "error" if sp.get("status") == "error" else "ok"
+            if status == "error":
+                has_err = True
+            if not root_name and not sp.get("parent_id"):
+                root_name = str(sp.get("name") or "")
+
+            p_tok = int(attrs.get("gen_ai.usage.input_tokens") or attrs.get("llm.usage.prompt_tokens") or 0)
+            c_tok = int(attrs.get("gen_ai.usage.output_tokens") or attrs.get("llm.usage.completion_tokens") or 0)
+            t_tok = int(attrs.get("gen_ai.usage.total_tokens") or 0)
+            span_tokens = t_tok or (p_tok + c_tok)
+            total_p_tok += p_tok
+            total_c_tok += c_tok
+            total_tok += span_tokens
+            if span_tokens > 0:
+                model_name = str(attrs.get("gen_ai.request.model") or "")
+                total_cost += estimate_cost_usd(
+                    model=model_name,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=span_tokens,
+                )
+
+            normalized.append(
+                {
+                    "span_id": str(sp["span_id"]),
+                    "parent_id": sp.get("parent_id") or None,
+                    "name": str(sp.get("name") or "span"),
+                    "kind": str(sp.get("kind") or "other"),
+                    "start_ms": start_ms,
+                    "duration_ms": dur_ms,
+                    "status": status,
+                    "attributes": attrs,
+                }
+            )
+
+        if not root_name and normalized:
+            root_name = normalized[0]["name"]
+        total_dur = round(max((sp["start_ms"] + sp["duration_ms"] for sp in normalized), default=0.0), 2)
+        final_tokens = total_tok or (total_p_tok + total_c_tok)
+        return normalized, total_dur, final_tokens, round(total_cost, 6), has_err, root_name
+
+    def ingest_otlp_payload(self, payload: dict[str, Any], *, project_id: str = "default") -> dict[str, Any]:
+        """Ingest standard OpenTelemetry OTLP/HTTP JSON traces and merge multi-batch nested spans accurately."""
         resource_spans = payload.get("resourceSpans") or []
         grouped: dict[str, dict[str, Any]] = {}
         ingested_span_count = 0
@@ -127,8 +158,7 @@ class OtlpOpsRepoMixin:
             for ss in rs.get("scopeSpans") or []:
                 if not isinstance(ss, dict):
                     continue
-                raw_spans = ss.get("spans") or []
-                for sp in raw_spans:
+                for sp in ss.get("spans") or []:
                     if not isinstance(sp, dict):
                         continue
                     trace_id = str(sp.get("traceId") or uuid.uuid4().hex)
@@ -140,15 +170,13 @@ class OtlpOpsRepoMixin:
                     st_code = str(st_obj.get("code") or "").upper()
                     status = "error" if st_code in ("ERROR", "STATUS_CODE_ERROR", "2") else "ok"
 
-                    # Compute relative ms timings
                     if "startTimeUnixNano" in sp and "endTimeUnixNano" in sp:
                         start_ns = int(sp["startTimeUnixNano"])
                         end_ns = int(sp["endTimeUnixNano"])
                         dur_ms = max(0.0, round((end_ns - start_ns) / 1_000_000.0, 2))
-                        raw_start_ns: int | None = start_ns
+                        attrs["_raw_start_ns"] = start_ns
                         start_ms = 0.0
                     else:
-                        raw_start_ns = None
                         start_ms = float(sp.get("startTimeMs") or 0.0)
                         dur_ms = float(sp.get("durationMs") or 0.0)
 
@@ -162,12 +190,8 @@ class OtlpOpsRepoMixin:
                             "service_name": service_name,
                             "resource_attributes": res_attrs,
                             "spans": [],
-                            "min_ns": None,
                         },
                     )
-                    if raw_start_ns is not None:
-                        if bucket["min_ns"] is None or raw_start_ns < bucket["min_ns"]:
-                            bucket["min_ns"] = raw_start_ns
                     bucket["spans"].append(
                         {
                             "span_id": span_id,
@@ -175,7 +199,6 @@ class OtlpOpsRepoMixin:
                             "name": name,
                             "kind": kind,
                             "start_ms": start_ms,
-                            "raw_start_ns": raw_start_ns,
                             "duration_ms": dur_ms,
                             "status": status,
                             "attributes": attrs,
@@ -186,79 +209,34 @@ class OtlpOpsRepoMixin:
         enriched_results = 0
         with self.db.session() as s:
             for trace_id, b in grouped.items():
-                min_ns = b["min_ns"]
-                normalized_spans: list[SpanRecord] = []
-                total_p_tok = 0
-                total_c_tok = 0
-                total_tok = 0
-                detected_model = ""
-                has_err = False
-                root_name = ""
                 merged_attrs = dict(b["resource_attributes"])
-
                 for sp in b["spans"]:
-                    s_ms = (
-                        round((sp["raw_start_ns"] - min_ns) / 1_000_000.0, 2)
-                        if (sp["raw_start_ns"] is not None and min_ns is not None)
-                        else sp["start_ms"]
-                    )
-                    attrs = sp["attributes"]
-                    merged_attrs.update(attrs)
-                    if sp["status"] == "error":
-                        has_err = True
-                    if not root_name and not sp["parent_id"]:
-                        root_name = sp["name"]
-                    if attrs.get("gen_ai.request.model") and not detected_model:
-                        detected_model = str(attrs["gen_ai.request.model"])
-                    total_p_tok += int(attrs.get("gen_ai.usage.input_tokens") or attrs.get("llm.usage.prompt_tokens") or 0)
-                    total_c_tok += int(attrs.get("gen_ai.usage.output_tokens") or attrs.get("llm.usage.completion_tokens") or 0)
-                    total_tok += int(attrs.get("gen_ai.usage.total_tokens") or 0)
-
-                    normalized_spans.append(
-                        SpanRecord(
-                            span_id=sp["span_id"],
-                            parent_id=sp["parent_id"],
-                            name=sp["name"],
-                            kind=sp["kind"],
-                            start_ms=max(0.0, s_ms),
-                            duration_ms=max(0.0, sp["duration_ms"]),
-                            status=sp["status"],
-                            attributes=attrs,
-                        )
-                    )
-
-                if not root_name and normalized_spans:
-                    root_name = normalized_spans[0].name
-                final_tokens = total_tok or (total_p_tok + total_c_tok)
-                total_dur = max((sp.start_ms + sp.duration_ms for sp in normalized_spans), default=0.0)
-                est_cost = estimate_cost_usd(
-                    model=detected_model,
-                    prompt_tokens=total_p_tok,
-                    completion_tokens=total_c_tok,
-                    total_tokens=final_tokens,
-                )
+                    merged_attrs.update(sp["attributes"])
 
                 run_id = str(merged_attrs.get("eval.run_id") or "").strip() or None
+                dataset_id = str(merged_attrs.get("eval.dataset_id") or "").strip() or None
                 case_id = str(merged_attrs.get("eval.case_id") or "").strip() or None
                 agent_id = str(merged_attrs.get("eval.agent_id") or "").strip() or None
                 session_id = str(merged_attrs.get("session.id") or merged_attrs.get("langfuse.session.id") or "").strip() or None
                 user_id = str(merged_attrs.get("enduser.id") or merged_attrs.get("user.id") or "").strip() or None
 
                 existing = s.get(IngestedTraceRow, trace_id)
-                span_dicts = [sp.model_dump() for sp in normalized_spans]
                 if existing is None:
+                    span_dicts, total_dur, final_tokens, est_cost, has_err, root_name = self._aggregate_spans(b["spans"])
                     s.add(
                         IngestedTraceRow(
                             trace_id=trace_id,
+                            project_id=project_id or "default",
                             service_name=b["service_name"],
                             agent_id=agent_id,
                             run_id=run_id,
+                            dataset_id=dataset_id,
                             case_id=case_id,
                             session_id=session_id,
                             user_id=user_id,
                             root_span_name=root_name,
                             status="error" if has_err else "ok",
-                            total_duration_ms=round(total_dur, 2),
+                            total_duration_ms=total_dur,
                             total_tokens=final_tokens,
                             estimated_cost_usd=est_cost,
                             spans=span_dicts,
@@ -268,23 +246,28 @@ class OtlpOpsRepoMixin:
                     )
                 else:
                     merged_by_id = {x["span_id"]: x for x in (existing.spans or [])}
-                    for sd in span_dicts:
+                    for sd in b["spans"]:
                         merged_by_id[sd["span_id"]] = sd
-                    existing.spans = list(merged_by_id.values())
-                    existing.total_duration_ms = max(existing.total_duration_ms, round(total_dur, 2))
-                    existing.total_tokens = max(existing.total_tokens, final_tokens)
-                    existing.estimated_cost_usd = max(existing.estimated_cost_usd, est_cost)
+                    span_dicts, total_dur, final_tokens, est_cost, has_err, root_name = self._aggregate_spans(
+                        list(merged_by_id.values())
+                    )
+                    existing.spans = span_dicts
+                    existing.total_duration_ms = total_dur
+                    existing.total_tokens = final_tokens
+                    existing.estimated_cost_usd = est_cost
+                    if root_name:
+                        existing.root_span_name = root_name
                     if has_err:
                         existing.status = "error"
 
-                # Auto-enrich matching EvalResultRow with real nested OTLP spans
                 if run_id and case_id:
-                    res_row = s.scalar(
-                        select(EvalResultRow).where(
-                            EvalResultRow.run_id == run_id,
-                            EvalResultRow.case_id == case_id,
-                        )
+                    stmt = select(EvalResultRow).where(
+                        EvalResultRow.run_id == run_id,
+                        EvalResultRow.case_id == case_id,
                     )
+                    if dataset_id:
+                        stmt = stmt.where(EvalResultRow.dataset_id == dataset_id)
+                    res_row = s.scalar(stmt)
                     if res_row is not None:
                         res_row.spans = span_dicts
                         enriched_results += 1
@@ -324,84 +307,40 @@ class OtlpOpsRepoMixin:
         scores: list[ScoreItem],
         diagnosis: str,
     ) -> str:
-        """Push a low-scoring production OTLP trace directly into the Human Review Queue."""
+        """Store low-scoring OTLP traces in dedicated eval_online_events table (never polluting eval_runs)."""
         with self.db.session() as s:
-            agent_id = trace.agent_id
-            if not agent_id or s.get(AgentTargetRow, agent_id) is None:
-                first_agent = s.scalars(select(AgentTargetRow.id).limit(1)).first()
-                agent_id = first_agent or "online-prod"
-                if s.get(AgentTargetRow, agent_id) is None:
-                    s.add(
-                        AgentTargetRow(
-                            id=agent_id,
-                            name="Production Online Traffic",
-                            short_name="线上流量",
-                            avatar="ON",
-                            protocol="http_generic",
-                            endpoint="otlp://ingested",
-                            description="Auto-created target for online OTLP evaluation.",
-                            config={},
-                            status="online",
-                            created_at=_utc_now(),
-                        )
-                    )
-                    s.flush()
-
-            online_run_id = f"online-{agent_id}"
-            run_row = s.get(EvalRunRow, online_run_id)
-            if run_row is None:
-                run_row = EvalRunRow(
-                    id=online_run_id,
-                    seq=0,
-                    agent_id=agent_id,
-                    dataset_ids=["online-otlp"],
-                    status="completed",
-                    progress=100.0,
-                    current_step="Online Production Monitoring",
-                    repeat_k=1,
-                    grader_mode="hybrid",
-                    judge_template_ids=[],
-                    label="线上自动评测",
-                    summary=RunSummary().model_dump(),
-                    created_at=_utc_now(),
-                    finished_at=_utc_now(),
-                )
-                s.add(run_row)
-                s.flush()
-
-            res_id = f"onl-{trace.trace_id[:16]}"
-            existing = s.get(EvalResultRow, res_id)
+            existing = s.scalar(select(OnlineEvalEventRow).where(OnlineEvalEventRow.trace_id == trace.trace_id))
             if existing is None:
+                ev_id = _short_id("onl")
                 s.add(
-                    EvalResultRow(
-                        id=res_id,
-                        run_id=online_run_id,
-                        dataset_id=f"otlp:{trace.service_name}",
+                    OnlineEvalEventRow(
+                        id=ev_id,
+                        project_id=trace.project_id or "default",
+                        trace_id=trace.trace_id,
+                        service_name=trace.service_name,
+                        agent_id=trace.agent_id,
                         case_id=trace.case_id or f"OTLP-{trace.trace_id[:8]}",
                         case_title=f"[线上告警] {trace.root_span_name or trace.service_name}",
-                        dimension="线上评测",
                         passed=False,
-                        hard_gate_passed=False,
-                        pass_at_k=0.0,
-                        pass_pow_k=0.0,
                         latency_ms=trace.total_duration_ms,
-                        steps=max(1, len(trace.spans)),
                         total_tokens=trace.total_tokens,
                         estimated_cost_usd=trace.estimated_cost_usd,
-                        failure_category="online_eval_fail",
-                        diagnosis=diagnosis,
                         prompt=prompt,
-                        answer_preview=answer[:600],
-                        full_answer=answer,
+                        answer=answer,
+                        diagnosis=diagnosis,
                         scores=[sc.model_dump() for sc in scores],
                         spans=[sp.model_dump() for sp in trace.spans],
+                        created_at=_utc_now(),
                     )
                 )
             else:
+                ev_id = existing.id
                 existing.diagnosis = diagnosis
                 existing.scores = [sc.model_dump() for sc in scores]
+                existing.prompt = prompt
+                existing.answer = answer
             s.commit()
-            return res_id
+            return ev_id
 
     def list_ingested_traces(
         self,
@@ -409,6 +348,7 @@ class OtlpOpsRepoMixin:
         service_name: str | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
+        project_id: str | None = None,
         limit: int = 50,
     ) -> list[IngestedTraceInfo]:
         with self.db.session() as s:
@@ -419,20 +359,26 @@ class OtlpOpsRepoMixin:
                 stmt = stmt.where(IngestedTraceRow.session_id == session_id)
             if run_id:
                 stmt = stmt.where(IngestedTraceRow.run_id == run_id)
+            if project_id:
+                stmt = stmt.where(IngestedTraceRow.project_id == project_id)
             rows = s.scalars(stmt).all()
             return [self._to_ingested_trace(r) for r in rows]
 
     # ------------------------- Online Eval Rules -------------------------
-    def list_online_rules(self) -> list[OnlineEvalRuleInfo]:
+    def list_online_rules(self, *, project_id: str | None = None) -> list[OnlineEvalRuleInfo]:
         with self.db.session() as s:
-            rows = s.scalars(select(OnlineEvalRuleRow).order_by(OnlineEvalRuleRow.created_at.desc())).all()
+            stmt = select(OnlineEvalRuleRow).order_by(OnlineEvalRuleRow.created_at.desc())
+            if project_id:
+                stmt = stmt.where(OnlineEvalRuleRow.project_id == project_id)
+            rows = s.scalars(stmt).all()
             return [self._to_online_rule(r) for r in rows]
 
-    def create_online_rule(self, payload: OnlineEvalRuleCreate) -> OnlineEvalRuleInfo:
+    def create_online_rule(self, payload: OnlineEvalRuleCreate, *, project_id: str = "default") -> OnlineEvalRuleInfo:
         now = _utc_now()
         with self.db.session() as s:
             row = OnlineEvalRuleRow(
                 id=_short_id("rule"),
+                project_id=project_id or "default",
                 name=payload.name.strip(),
                 service_name=(payload.service_name or "*").strip(),
                 sample_rate=float(payload.sample_rate),
@@ -482,9 +428,12 @@ class OtlpOpsRepoMixin:
             return True
 
     # ------------------------- Scheduled Regressions -------------------------
-    def list_schedules(self) -> list[EvalScheduleInfo]:
+    def list_schedules(self, *, project_id: str | None = None) -> list[EvalScheduleInfo]:
         with self.db.session() as s:
-            rows = s.scalars(select(EvalScheduleRow).order_by(EvalScheduleRow.created_at.desc())).all()
+            stmt = select(EvalScheduleRow).order_by(EvalScheduleRow.created_at.desc())
+            if project_id:
+                stmt = stmt.where(EvalScheduleRow.project_id == project_id)
+            rows = s.scalars(stmt).all()
             return [self._to_schedule(r) for r in rows]
 
     def get_schedule(self, schedule_id: str) -> EvalScheduleInfo | None:
@@ -492,10 +441,11 @@ class OtlpOpsRepoMixin:
             r = s.get(EvalScheduleRow, schedule_id)
             return self._to_schedule(r) if r else None
 
-    def create_schedule(self, payload: EvalScheduleCreate) -> EvalScheduleInfo:
+    def create_schedule(self, payload: EvalScheduleCreate, *, project_id: str = "default") -> EvalScheduleInfo:
         with self.db.session() as s:
             row = EvalScheduleRow(
                 id=_short_id("sched"),
+                project_id=project_id or "default",
                 name=payload.name.strip(),
                 agent_id=payload.agent_id,
                 dataset_ids=list(payload.dataset_ids),
@@ -560,7 +510,7 @@ class OtlpOpsRepoMixin:
             s.commit()
 
     def claim_due_schedules(self) -> list[str]:
-        """Multi-replica safe schedule claiming using FOR UPDATE SKIP LOCKED on PostgreSQL."""
+        """Multi-replica & SQLite/PG timezone-safe schedule claiming with stale-running recovery."""
         now = _utc_now()
         claimed: list[str] = []
         with self.db.session() as s:
@@ -569,7 +519,14 @@ class OtlpOpsRepoMixin:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = s.scalars(stmt).all()
             for r in rows:
-                due = r.last_run_at is None or (now - r.last_run_at) >= timedelta(minutes=max(1, int(r.interval_minutes)))
+                last_at = _as_utc(r.last_run_at)
+                interval_delta = timedelta(minutes=max(1, int(r.interval_minutes)))
+                if r.last_status == "running" and last_at is not None:
+                    # Reclaim only if stuck longer than max(interval, 30 min)
+                    stale_limit = max(interval_delta, timedelta(minutes=30))
+                    due = (now - last_at) >= stale_limit
+                else:
+                    due = last_at is None or (now - last_at) >= interval_delta
                 if due:
                     r.last_run_at = now
                     r.last_status = "running"
@@ -582,6 +539,7 @@ class OtlpOpsRepoMixin:
     def _to_ingested_trace(r: IngestedTraceRow) -> IngestedTraceInfo:
         return IngestedTraceInfo(
             trace_id=r.trace_id,
+            project_id=r.project_id or "default",
             service_name=r.service_name,
             agent_id=r.agent_id,
             run_id=r.run_id,
@@ -604,6 +562,7 @@ class OtlpOpsRepoMixin:
     def _to_online_rule(r: OnlineEvalRuleRow) -> OnlineEvalRuleInfo:
         return OnlineEvalRuleInfo(
             id=r.id,
+            project_id=r.project_id or "default",
             name=r.name,
             service_name=r.service_name,
             sample_rate=float(r.sample_rate),
@@ -619,6 +578,7 @@ class OtlpOpsRepoMixin:
     def _to_schedule(r: EvalScheduleRow) -> EvalScheduleInfo:
         return EvalScheduleInfo(
             id=r.id,
+            project_id=r.project_id or "default",
             name=r.name,
             agent_id=r.agent_id,
             dataset_ids=list(r.dataset_ids or []),
@@ -636,7 +596,7 @@ class OtlpOpsRepoMixin:
         )
 
     def compute_matrix(self, run_ids: list[str]) -> dict[str, Any]:
-        """Compute multi-run (2-6 runs) side-by-side matrix across cases, latency, cost, and pass rates."""
+        """Compute multi-run (2-6 runs) side-by-side matrix keyed by composite (dataset_id, case_id)."""
         runs: list[EvalRunInfo] = []
         for rid in dict.fromkeys(run_ids):
             r = self.get_run(rid, include_results=True)
@@ -656,22 +616,24 @@ class OtlpOpsRepoMixin:
             for r in runs
         ]
         case_order: list[str] = []
-        case_titles: dict[str, str] = {}
+        case_meta: dict[str, tuple[str, str, str]] = {}
         run_case_maps: dict[str, dict[str, EvalResultRecord]] = {}
         for r in runs:
             cmap: dict[str, EvalResultRecord] = {}
             for res in r.results:
-                cmap[res.case_id] = res
-                if res.case_id not in case_titles:
-                    case_order.append(res.case_id)
-                    case_titles[res.case_id] = res.case_title
+                ckey = _case_key(res.dataset_id, res.case_id)
+                cmap[ckey] = res
+                if ckey not in case_meta:
+                    case_order.append(ckey)
+                    case_meta[ckey] = (res.dataset_id, res.case_id, res.case_title)
             run_case_maps[r.id] = cmap
 
         rows = []
-        for cid in case_order:
+        for ckey in case_order:
+            ds_id, cid, title = case_meta[ckey]
             cells: dict[str, Any] = {}
             for r in runs:
-                rec = run_case_maps[r.id].get(cid)
+                rec = run_case_maps[r.id].get(ckey)
                 cells[r.id] = (
                     {
                         "passed": rec.passed,
@@ -682,12 +644,11 @@ class OtlpOpsRepoMixin:
                     if rec
                     else None
                 )
-            rows.append({"case_id": cid, "case_title": case_titles[cid], "cells": cells})
+            rows.append({"case_key": ckey, "dataset_id": ds_id, "case_id": cid, "case_title": title, "cells": cells})
         return {"columns": columns, "rows": rows}
 
-    def list_otlp_threads(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Group ingested OTLP traces by session_id into chronological conversation threads."""
-        traces = self.list_ingested_traces(limit=200)
+    def list_otlp_threads(self, *, project_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        traces = self.list_ingested_traces(project_id=project_id, limit=200)
         grouped: dict[str, list[IngestedTraceInfo]] = {}
         for t in traces:
             key = t.session_id or f"single:{t.trace_id}"
@@ -712,15 +673,17 @@ class OtlpOpsRepoMixin:
         threads.sort(key=lambda x: x["latest_at"], reverse=True)
         return threads[:limit]
 
-    def get_otlp_analytics(self, *, days: int = 7) -> dict[str, Any]:
-        """Aggregate production OTLP traces into KPI summary and daily trend series."""
+    def get_otlp_analytics(self, *, days: int = 7, project_id: str | None = None) -> dict[str, Any]:
         cutoff = _utc_now() - timedelta(days=max(1, min(30, days)))
         with self.db.session() as s:
-            rows = s.scalars(
+            stmt = (
                 select(IngestedTraceRow)
                 .where(IngestedTraceRow.created_at >= cutoff)
                 .order_by(IngestedTraceRow.created_at.asc())
-            ).all()
+            )
+            if project_id:
+                stmt = stmt.where(IngestedTraceRow.project_id == project_id)
+            rows = s.scalars(stmt).all()
 
         total = len(rows)
         errors = sum(1 for r in rows if r.status == "error")
@@ -735,7 +698,7 @@ class OtlpOpsRepoMixin:
 
         daily: dict[str, dict[str, Any]] = {}
         for r in rows:
-            day_key = r.created_at.strftime("%m-%d")
+            day_key = r.created_at.strftime("%Y-%m-%d")
             bucket = daily.setdefault(
                 day_key,
                 {"date": day_key, "traces": 0, "errors": 0, "cost_usd": 0.0, "lat_sum": 0.0},
@@ -769,15 +732,18 @@ class OtlpOpsRepoMixin:
         }
 
     # ------------------------- Prompt Version Registry -------------------------
-    def list_prompts(self, *, name: str | None = None) -> list[PromptTemplateInfo]:
+    def list_prompts(self, *, name: str | None = None, project_id: str | None = None) -> list[PromptTemplateInfo]:
         with self.db.session() as s:
             stmt = select(PromptTemplateRow).order_by(PromptTemplateRow.name.asc(), PromptTemplateRow.version.desc())
             if name:
                 stmt = stmt.where(PromptTemplateRow.name == name)
+            if project_id:
+                stmt = stmt.where(PromptTemplateRow.project_id == project_id)
             rows = s.scalars(stmt).all()
             return [
                 PromptTemplateInfo(
                     id=r.id,
+                    project_id=r.project_id or "default",
                     name=r.name,
                     version=int(r.version),
                     label=r.label,
@@ -790,36 +756,44 @@ class OtlpOpsRepoMixin:
                 for r in rows
             ]
 
-    def create_prompt(self, payload: PromptTemplateCreate) -> PromptTemplateInfo:
+    def create_prompt(self, payload: PromptTemplateCreate, *, project_id: str = "default") -> PromptTemplateInfo:
         clean_name = payload.name.strip()
-        with self.db.session() as s:
-            max_ver = s.scalar(select(func.max(PromptTemplateRow.version)).where(PromptTemplateRow.name == clean_name)) or 0
-            next_ver = int(max_ver) + 1
-            row = PromptTemplateRow(
-                id=_short_id("prm"),
-                name=clean_name,
-                version=next_ver,
-                label=payload.label,
-                system_prompt=payload.system_prompt.strip(),
-                model=payload.model.strip(),
-                temperature=float(payload.temperature),
-                description=payload.description.strip(),
-                created_at=_utc_now(),
-            )
-            s.add(row)
-            s.commit()
-            s.refresh(row)
-            return PromptTemplateInfo(
-                id=row.id,
-                name=row.name,
-                version=int(row.version),
-                label=row.label,
-                system_prompt=row.system_prompt,
-                model=row.model,
-                temperature=float(row.temperature),
-                description=row.description,
-                created_at=row.created_at,
-            )
+        for _attempt in range(5):
+            with self.db.session() as s:
+                max_ver = s.scalar(select(func.max(PromptTemplateRow.version)).where(PromptTemplateRow.name == clean_name)) or 0
+                next_ver = int(max_ver) + 1
+                row = PromptTemplateRow(
+                    id=_short_id("prm"),
+                    project_id=project_id or "default",
+                    name=clean_name,
+                    version=next_ver,
+                    label=payload.label,
+                    system_prompt=payload.system_prompt.strip(),
+                    model=payload.model.strip(),
+                    temperature=float(payload.temperature),
+                    description=payload.description.strip(),
+                    created_at=_utc_now(),
+                )
+                s.add(row)
+                try:
+                    s.commit()
+                    s.refresh(row)
+                    return PromptTemplateInfo(
+                        id=row.id,
+                        project_id=row.project_id or "default",
+                        name=row.name,
+                        version=int(row.version),
+                        label=row.label,
+                        system_prompt=row.system_prompt,
+                        model=row.model,
+                        temperature=float(row.temperature),
+                        description=row.description,
+                        created_at=row.created_at,
+                    )
+                except IntegrityError:
+                    s.rollback()
+                    continue
+        raise RuntimeError(f"Failed to allocate prompt version for '{clean_name}' after retries")
 
     def delete_prompt(self, prompt_id: str) -> bool:
         with self.db.session() as s:
@@ -829,4 +803,3 @@ class OtlpOpsRepoMixin:
             s.delete(row)
             s.commit()
             return True
-

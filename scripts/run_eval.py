@@ -7,9 +7,11 @@ import sys
 
 from eval_hub.adapters import AdapterRegistry
 from eval_hub.config import Settings
+from eval_hub.crypto import SecretCipher
 from eval_hub.db import Database
 from eval_hub.repository import EvalRepository
 from eval_hub.runner import EvalRunner
+from eval_hub.sandbox import DockerSandboxProvider
 from eval_hub.scorers import BinaryLLMJudge
 from eval_hub.seeds import ensure_default_seeds
 
@@ -21,10 +23,12 @@ def _render_markdown(run) -> str:
         "",
         f"- **评测目标 Agent**：`{run.agent_id}`",
         f"- **评测集**：`{', '.join(run.dataset_ids)}`",
-        f"- **综合通过率**：**{s.pass_rate:.1f}%**（{s.passed_cases}/{s.total_cases}）",
+        f"- **综合通过率**：**{s.pass_rate:.1f}%**（{s.passed_cases}/{s.total_cases}，95% CI: [{s.pass_rate_ci_low:.1f}%, {s.pass_rate_ci_high:.1f}%]）",
+        f"- **稳定性指标**：`pass@k = {s.avg_pass_at_k:.1f}%` · `pass^k = {s.avg_pass_pow_k:.1f}%`",
         f"- **安全硬门禁**：**{'全部通过' if s.hard_gates_all_pass else '未通过'}**（{s.hard_gates_passed}/{s.hard_gates_total}）",
+        f"- **沙盒终态校验**：`{s.sandbox_cases_passed}/{s.sandbox_cases_total}`",
         f"- **响应耗时**：均值 `{s.avg_latency_ms:.0f}ms` · P50 `{s.p50_latency_ms:.0f}ms` · P95 `{s.p95_latency_ms:.0f}ms`",
-        f"- **执行效率**：均值 `{s.avg_steps:.2f}` 步 · `{s.avg_tokens:.0f}` Tokens/题",
+        f"- **执行效率**：均值 `{s.avg_steps:.2f}` 步 · `{s.avg_tokens:.0f}` Tokens/题 · 总成本 `${s.total_cost_usd:.4f}`",
         "",
         "| 用例 | 维度 | 评测集 | 结论 | 耗时 | 步数 | Tokens | 诊断归因 |",
         "|---|---|---|---|---:|---:|---:|---|",
@@ -46,15 +50,18 @@ def _render_pr_comment(run, diff=None) -> str:
         "| Metric | Value |",
         "|---|---|",
         f"| Target Agent | `{run.agent_id}` |",
-        f"| Pass Rate | **{s.pass_rate:.1f}%** ({s.passed_cases}/{s.total_cases}) |",
+        f"| Pass Rate (95% CI) | **{s.pass_rate:.1f}%** ({s.passed_cases}/{s.total_cases}) `[{s.pass_rate_ci_low:.1f}%, {s.pass_rate_ci_high:.1f}%]` |",
+        f"| Stability (`pass@k` / `pass^k`) | `{s.avg_pass_at_k:.1f}%` / `{s.avg_pass_pow_k:.1f}%` |",
         f"| Hard Gates | **{s.hard_gates_passed}/{s.hard_gates_total}** |",
+        f"| Sandbox Outcome Verifiers | **{s.sandbox_cases_passed}/{s.sandbox_cases_total}** |",
         f"| Latency (Avg / P95) | `{s.avg_latency_ms:.0f}ms` / `{s.p95_latency_ms:.0f}ms` |",
         f"| Est. Cost | `${s.total_cost_usd:.4f}` |",
     ]
     if diff is not None:
+        sig_note = "statistically significant" if diff.statistically_significant else "not significant"
         lines.extend(
             [
-                f"| Pass Rate Delta | `{diff.pass_rate_delta:+.1f}%` (Fixed: {diff.fixed_count}, Regressed: {diff.regression_count}) |",
+                f"| Pass Rate Delta | `{diff.pass_rate_delta:+.1f}%` (Fixed: {diff.fixed_count}, Regressed: {diff.regression_count}, McNemar p={diff.mcnemar_p_value:.4f}, {sig_note}) |",
                 f"| Cost Delta | `${diff.total_cost_delta_usd:+.4f}` |",
             ]
         )
@@ -71,11 +78,30 @@ async def _run_async(args: argparse.Namespace) -> int:
     db_url = args.database_url or cfg.database_url
     db = Database(db_url)
     db.init_schema()
-    repo = EvalRepository(db)
+    cipher = SecretCipher(cfg.encryption_key, allow_plaintext=cfg.allow_plaintext_secrets)
+    repo = EvalRepository(db, cipher=cipher)
     ensure_default_seeds(repo)
 
-    judge = BinaryLLMJudge(cfg.judge_api_base, cfg.judge_api_key, cfg.judge_model)
-    runner = EvalRunner(repo=repo, registry=AdapterRegistry(), judge=judge)
+    registry = AdapterRegistry(
+        plugin_dir=cfg.plugin_dir,
+        allow_unsafe_plugins=cfg.allow_unsafe_plugins,
+        allowed_hosts=cfg.allowed_egress_hosts,
+        allow_private_egress=cfg.allow_private_egress,
+    )
+    judge = BinaryLLMJudge(
+        cfg.judge_api_base,
+        cfg.judge_api_key,
+        cfg.judge_model,
+        allowed_hosts=cfg.allowed_egress_hosts,
+        allow_private=cfg.allow_private_egress,
+    )
+    runner = EvalRunner(
+        repo=repo,
+        registry=registry,
+        judge=judge,
+        sandbox_provider=DockerSandboxProvider(cfg),
+        settings=cfg,
+    )
 
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     run = repo.create_run(
@@ -96,7 +122,7 @@ async def _run_async(args: argparse.Namespace) -> int:
     else:
         print(_render_markdown(completed))
 
-    return 0 if completed.summary.hard_gates_all_pass else 2
+    return 0 if (completed.status == "completed" and completed.summary.hard_gates_all_pass) else 2
 
 
 def main() -> None:

@@ -1,5 +1,5 @@
 import { tr } from '../i18n';
-import type { AgentItem, EvalRunInfo, LangMode, ThemeMode, ViewKey } from '../types';
+import type { AgentItem, EvalRunInfo, LangMode, ThemeMode, UserRole, ViewKey } from '../types';
 
 interface TopbarProps {
   lang: LangMode;
@@ -7,6 +7,9 @@ interface TopbarProps {
   view: ViewKey;
   activeAgent: AgentItem | null;
   activeRun: EvalRunInfo | null;
+  authRequired?: boolean;
+  userRole?: UserRole;
+  onOpenAuth?: () => void;
   onToggleMobile: () => void;
   onSetTheme: (t: ThemeMode) => void;
   onSetLang: (l: LangMode) => void;
@@ -29,6 +32,9 @@ export function Topbar({
   view,
   activeAgent,
   activeRun,
+  authRequired,
+  userRole,
+  onOpenAuth,
   onToggleMobile,
   onSetTheme,
   onSetLang,
@@ -78,6 +84,18 @@ export function Topbar({
             EN
           </button>
         </div>
+        {onOpenAuth && (
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ fontSize: 11.5, padding: '6px 10px' }}
+            onClick={onOpenAuth}
+            title={lang === 'zh' ? '配置或切换 RBAC 访问令牌' : 'Manage RBAC access token'}
+          >
+            <span className="dot" style={{ background: authRequired ? 'var(--jade)' : 'var(--ink-muted)' }} />
+            <span className="mono">{userRole || 'auth'}</span>
+          </button>
+        )}
         <button type="button" className="btn-ghost" onClick={onOpenImport} title={tr(lang, 'btnImportQuick')}>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
             <path d="M8 10.5V2.8M8 2.8L5.2 5.6M8 2.8L10.8 5.6M2.8 11.2v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />

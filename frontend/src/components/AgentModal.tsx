@@ -40,6 +40,13 @@ export function AgentModal({
   const [endpoint, setEndpoint] = useState(agent?.endpoint ?? '');
   const [modelName, setModelName] = useState(String(cfg.model || ''));
   const [promptField, setPromptField] = useState(String(cfg.prompt_field || 'message'));
+  const [answerField, setAnswerField] = useState(String(cfg.answer_field || ''));
+  const [cancelEndpoint, setCancelEndpoint] = useState(String(cfg.cancel_endpoint || ''));
+  const [systemPrompt, setSystemPrompt] = useState(String(cfg.system_prompt || ''));
+  const [slaP95Ms, setSlaP95Ms] = useState(cfg.sla_p95_ms ? String(cfg.sla_p95_ms) : '4000');
+  const [qpsLimit, setQpsLimit] = useState(cfg.qps_limit ? String(cfg.qps_limit) : '');
+  const [timeoutS, setTimeoutS] = useState(cfg.timeout_s ? String(cfg.timeout_s) : '60');
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [sseMode, setSseMode] = useState(Boolean(cfg.sse));
   const [toolName, setToolName] = useState(String(cfg.tool_name || 'ask_agent'));
   const [authType, setAuthType] = useState<AuthType>(agent?.auth_type ?? 'bearer');
@@ -78,13 +85,20 @@ export function AgentModal({
     if (protocol === 'openai_compat' && modelName.trim()) {
       out.model = modelName.trim();
     } else if (protocol === 'http_generic') {
-      if (promptField.trim() && promptField.trim() !== 'message') {
-        out.prompt_field = promptField.trim();
-      }
+      out.prompt_field = promptField.trim() || 'message';
+      if (answerField.trim()) out.answer_field = answerField.trim();
+      if (cancelEndpoint.trim()) out.cancel_endpoint = cancelEndpoint.trim();
       out.sse = sseMode;
     } else if (protocol === 'mcp_server' && toolName.trim()) {
       out.tool_name = toolName.trim();
     }
+    if (systemPrompt.trim()) out.system_prompt = systemPrompt.trim();
+    const slaVal = Number(slaP95Ms);
+    if (Number.isFinite(slaVal) && slaVal > 0) out.sla_p95_ms = Math.round(slaVal);
+    const qpsVal = Number(qpsLimit);
+    if (qpsLimit.trim() && Number.isFinite(qpsVal) && qpsVal > 0) out.qps_limit = qpsVal;
+    const toVal = Number(timeoutS);
+    if (timeoutS.trim() && Number.isFinite(toVal) && toVal > 0) out.timeout_s = toVal;
     if (authType === 'bearer') {
       out.api_key = apiKey;
     } else if (authType === 'custom_header') {
@@ -336,6 +350,57 @@ export function AgentModal({
                 />
               </div>
             )}
+
+            <div style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ fontSize: 11.5, padding: '4px 10px' }}
+                onClick={() => setShowAdvanced((v) => !v)}
+              >
+                {showAdvanced
+                  ? lang === 'zh'
+                    ? '收起高级参数 ▴'
+                    : 'Hide Advanced ▴'
+                  : lang === 'zh'
+                    ? '+ 高级参数（SLA / 限流 / 超时 / Cancel / System Prompt）'
+                    : '+ Advanced (SLA / QPS / Timeout / Cancel / System Prompt)'}
+              </button>
+              {showAdvanced && (
+                <div style={{ marginTop: 10, padding: '12px 14px', borderRadius: 12, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                    <div>
+                      <label className="field-label">SLA P95 (ms)</label>
+                      <input className="input mono" style={{ background: 'var(--bg-card)' }} type="number" value={slaP95Ms} onChange={(e) => setSlaP95Ms(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="field-label">{lang === 'zh' ? '限流 QPS（空=不限）' : 'QPS Limit'}</label>
+                      <input className="input mono" style={{ background: 'var(--bg-card)' }} type="number" step="0.5" value={qpsLimit} onChange={(e) => setQpsLimit(e.target.value)} placeholder="e.g. 5" />
+                    </div>
+                    <div>
+                      <label className="field-label">{lang === 'zh' ? '单次超时 (s)' : 'Timeout (s)'}</label>
+                      <input className="input mono" style={{ background: 'var(--bg-card)' }} type="number" value={timeoutS} onChange={(e) => setTimeoutS(e.target.value)} />
+                    </div>
+                  </div>
+                  {protocol === 'http_generic' && (
+                    <div className="grid-2" style={{ gap: 8 }}>
+                      <div>
+                        <label className="field-label">{lang === 'zh' ? '回答提取字段 (answer_field)' : 'Answer Field'}</label>
+                        <input className="input mono" style={{ background: 'var(--bg-card)' }} value={answerField} onChange={(e) => setAnswerField(e.target.value)} placeholder="data.answer / reply" />
+                      </div>
+                      <div>
+                        <label className="field-label">{lang === 'zh' ? '主动取消接口 (cancel_endpoint)' : 'Cancel Endpoint'}</label>
+                        <input className="input mono" style={{ background: 'var(--bg-card)' }} value={cancelEndpoint} onChange={(e) => setCancelEndpoint(e.target.value)} placeholder="https://.../cancel" />
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <label className="field-label">System Prompt ({lang === 'zh' ? '可选' : 'Optional'})</label>
+                    <textarea className="input" style={{ background: 'var(--bg-card)' }} rows={2} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} placeholder={lang === 'zh' ? '默认注入给 Agent 的系统指令...' : 'Optional default system prompt...'} />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           <div style={{ padding: '14px 16px', borderRadius: 13, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)', display: 'flex', flexDirection: 'column', gap: 12 }}>

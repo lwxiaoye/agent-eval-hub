@@ -4,6 +4,33 @@ export type ViewKey = 'overview' | 'datasets' | 'compare' | 'traces' | 'review' 
 export type ProtocolType = 'demo_mock' | 'openai_compat' | 'http_generic' | 'mcp_server' | 'python_plugin';
 export type AuthType = 'none' | 'bearer' | 'custom_header' | 'login_exchange';
 export type ToastKind = 'info' | 'success' | 'error';
+export type UserRole = 'viewer' | 'reviewer' | 'admin';
+
+export interface SandboxFile {
+  path: string;
+  content: string;
+  encoding?: 'utf-8' | 'base64';
+}
+
+export interface EnvironmentSpec {
+  enabled: boolean;
+  image?: string;
+  network_mode?: 'none' | 'sandbox_bridge';
+  files?: SandboxFile[];
+  setup_commands?: string[];
+  mock_endpoints?: Array<Record<string, unknown>>;
+  start_mock_server?: boolean;
+  setup_hook_url?: string;
+  teardown_hook_url?: string;
+  timeout_s?: number;
+}
+
+export interface StateVerifierSpec {
+  name: string;
+  kind: 'file_exists' | 'file_regex' | 'sqlite_query' | 'cmd_exit_zero' | 'mock_audit_assert' | 'external_http_verify';
+  hard_gate?: boolean;
+  params: Record<string, unknown>;
+}
 
 export interface SpanRecord {
   span_id: string;
@@ -19,6 +46,7 @@ export interface SpanRecord {
 export interface ScoreItem {
   name: string;
   passed: boolean;
+  status?: 'pass' | 'fail' | 'skipped' | 'error';
   value: number;
   hard_gate: boolean;
   reason: string;
@@ -38,10 +66,12 @@ export interface TrialRecord {
   failure_category?: string | null;
   diagnosis: string;
   answer: string;
-  transcript?: Array<{ role: string; content: string; turn?: number }>;
+  transcript?: Array<{ role: string; content: string; turn?: number; name?: string; step?: number }>;
   tool_calls: Array<Record<string, unknown>>;
   retrieved_chunks: Array<Record<string, unknown>>;
   scores: ScoreItem[];
+  outcome_checks?: ScoreItem[];
+  sandbox_audit?: Array<Record<string, unknown>>;
   spans: SpanRecord[];
 }
 
@@ -62,16 +92,19 @@ export interface EvalResultRecord {
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens: number;
+  total_run_tokens?: number;
   estimated_cost_usd?: number;
   failure_category?: string | null;
   diagnosis: string;
   prompt?: string;
   answer_preview: string;
   full_answer?: string;
-  transcript?: Array<{ role: string; content: string; turn?: number }>;
+  transcript?: Array<{ role: string; content: string; turn?: number; name?: string; step?: number }>;
   tool_calls?: Array<Record<string, unknown>>;
   retrieved_chunks?: Array<Record<string, unknown>>;
   scores: ScoreItem[];
+  outcome_checks?: ScoreItem[];
+  sandbox_audit?: Array<Record<string, unknown>>;
   spans: SpanRecord[];
   trials?: TrialRecord[];
 }
@@ -89,19 +122,35 @@ export interface LatencySplitItem {
   kind: string;
 }
 
+export interface HardGateBreakdownItem {
+  id: string;
+  label: string;
+  status: 'pass' | 'fail' | 'not_tested';
+  passed: number;
+  total: number;
+}
+
 export interface RunSummary {
   total_cases: number;
   passed_cases: number;
   pass_rate: number;
+  pass_rate_ci_low?: number;
+  pass_rate_ci_high?: number;
+  avg_pass_at_k?: number;
+  avg_pass_pow_k?: number;
   hard_gates_total: number;
   hard_gates_passed: number;
   hard_gates_all_pass: boolean;
+  hard_gate_breakdown?: HardGateBreakdownItem[];
+  sandbox_cases_total?: number;
+  sandbox_cases_passed?: number;
   avg_latency_ms: number;
   p50_latency_ms: number;
   p95_latency_ms: number;
   avg_steps: number;
   avg_tokens: number;
   total_tokens?: number;
+  total_run_tokens?: number;
   total_cost_usd?: number;
   avg_cost_usd?: number;
   failure_breakdown: Record<string, number>;
@@ -111,9 +160,11 @@ export interface RunSummary {
 
 export interface EvalRunInfo {
   id: string;
+  project_id?: string;
   seq: number;
   agent_id: string;
   dataset_ids: string[];
+  dataset_snapshots?: Record<string, { version?: string; snapshot_id?: string; case_count?: number }>;
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   progress: number;
   current_step: string;
@@ -137,6 +188,7 @@ export interface BoundDatasetSummary {
 
 export interface AgentItem {
   id: string;
+  project_id?: string;
   name: string;
   short_name: string;
   avatar: string;
@@ -165,11 +217,16 @@ export interface EvalCase {
   expected_summary: string;
   gate_label: string;
   hard_gate: boolean;
+  status?: 'active' | 'draft';
   assertions: Record<string, unknown>;
+  tools?: Array<Record<string, unknown>>;
+  environment?: EnvironmentSpec | null;
+  outcome_verifiers?: StateVerifierSpec[];
 }
 
 export interface DatasetInfo {
   id: string;
+  project_id?: string;
   name: string;
   description: string;
   origin: 'system' | 'custom';
@@ -178,6 +235,7 @@ export interface DatasetInfo {
   case_count: number;
   version: string;
   cases: EvalCase[];
+  warnings?: string[];
 }
 
 export interface RunStatusResponse {
@@ -193,6 +251,7 @@ export interface RunStatusResponse {
 }
 
 export interface RunDiffItem {
+  case_key?: string;
   case_id: string;
   case_title: string;
   dataset_id: string;
@@ -216,6 +275,9 @@ export interface RunDiffResponse {
   total_cost_delta_usd?: number;
   fixed_count: number;
   regression_count: number;
+  mcnemar_p_value?: number;
+  statistically_significant?: boolean;
+  sample_size_warning?: string;
   items: RunDiffItem[];
 }
 
@@ -245,6 +307,9 @@ export interface HealthResponse {
   status: string;
   database_dialect: string;
   judge_configured: boolean;
+  auth_required?: boolean;
+  encryption_enabled?: boolean;
+  sandbox_image?: string;
   version: string;
 }
 
@@ -261,6 +326,14 @@ export interface AgentTestResponse {
 
 export type JudgeScoreType = 'binary' | 'numeric_1_5';
 
+export interface JudgeCalibrationExample {
+  prompt: string;
+  answer: string;
+  expected_passed: boolean;
+  reason?: string;
+  source_result_id?: string;
+}
+
 export interface JudgeTemplateInfo {
   id: string;
   name: string;
@@ -270,6 +343,7 @@ export interface JudgeTemplateInfo {
   system_prompt: string;
   model: string;
   is_builtin: boolean;
+  calibration_examples?: JudgeCalibrationExample[];
   created_at: string;
   updated_at: string;
 }
@@ -292,6 +366,7 @@ export interface AnnotationInfo {
 
 export interface AnnotationQueueItem {
   result_id: string;
+  source?: 'offline_run' | 'online_otlp';
   run_id: string;
   agent_id: string;
   dataset_id: string;
@@ -308,6 +383,7 @@ export interface AnnotationQueueItem {
   full_answer: string;
   scores: ScoreItem[];
   annotation?: AnnotationInfo | null;
+  annotations?: AnnotationInfo[];
   disagreed: boolean;
 }
 
@@ -320,6 +396,11 @@ export interface AnnotationAlignmentSummary {
   false_positive_count: number;
   false_negative_count: number;
   agreement_rate?: number | null;
+  cohens_kappa?: number | null;
+  precision?: number | null;
+  recall?: number | null;
+  f1?: number | null;
+  unique_reviewers?: number;
 }
 
 export interface AnnotationQueueResponse {
@@ -379,10 +460,13 @@ export interface EvalScheduleInfo {
 }
 
 export interface PairwiseItem {
+  case_key?: string;
   case_id: string;
+  dataset_id?: string;
   case_title: string;
   winner: 'A' | 'B' | 'tie';
   reason: string;
+  position_bias_detected?: boolean;
   baseline_passed: boolean;
   current_passed: boolean;
 }
@@ -394,7 +478,11 @@ export interface PairwiseCompareResponse {
   a_wins: number;
   b_wins: number;
   ties: number;
+  position_bias_count?: number;
   b_win_rate: number;
+  p_value?: number;
+  statistically_significant?: boolean;
+  sample_size_warning?: string;
   items: PairwiseItem[];
 }
 
@@ -432,6 +520,8 @@ export interface MatrixCompareResponse {
     total_cases: number;
   }>;
   rows: Array<{
+    case_key?: string;
+    dataset_id?: string;
     case_id: string;
     case_title: string;
     cells: Record<string, { passed: boolean; latency_ms: number; cost_usd: number; diagnosis: string } | null>;

@@ -1,10 +1,5 @@
 from __future__ import annotations
 
-import csv
-import io
-import json
-import uuid
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select
@@ -16,65 +11,38 @@ from .db import (
     Database,
     DatasetBindingRow,
     DatasetRow,
-    DatasetSnapshotRow,
     EvalCaseRow,
     EvalResultRow,
     EvalRunRow,
-    EvalScheduleRow,
-    IngestedTraceRow,
+    EvalSettingRow,
     JudgeTemplateRow,
-    OnlineEvalRuleRow,
     ProjectRow,
-    PromptTemplateRow,
 )
-from .pricing import estimate_cost_usd
-from .schemas import (
-    AgentTarget,
-    AgentTargetCreate,
-    AgentTargetUpdate,
-    AnnotationAlignmentSummary,
-    AnnotationCreate,
-    AnnotationInfo,
-    AnnotationQueueItem,
-    AnnotationQueueResponse,
-    DatasetCreate,
-    DatasetInfo,
-    EvalCase,
-    EvalCaseInput,
-    EvalCaseUpdate,
-    EvalResultRecord,
-    EvalRunInfo,
-    EvalScheduleCreate,
-    EvalScheduleInfo,
-    EvalScheduleUpdate,
-    IngestedTraceInfo,
-    JudgeTemplateCreate,
-    JudgeTemplateInfo,
-    JudgeTemplateUpdate,
-    OnlineEvalRuleCreate,
-    OnlineEvalRuleInfo,
-    OnlineEvalRuleUpdate,
-    ProjectCreate,
-    ProjectInfo,
-    PromoteToDatasetRequest,
-    PromptTemplateCreate,
-    PromptTemplateInfo,
-    RunDiffItem,
-    RunDiffResponse,
-    RunStatusResponse,
-    RunSummary,
-    ScoreItem,
-    SpanRecord,
-    TrialRecord,
-)
-
-
-from .repos._helpers import _short_id, _utc_now
 from .repos import (
     DatasetsRepoMixin,
     JudgesAnnotationsRepoMixin,
     OtlpOpsRepoMixin,
     RunsRepoMixin,
+)
+from .repos._helpers import _short_id, _utc_now
+from .schemas import (
+    AgentTarget,
+    AgentTargetCreate,
+    AgentTargetUpdate,
+    AnnotationInfo,
+    EnvironmentSpec,
+    EvalCase,
+    EvalResultRecord,
+    EvalRunInfo,
+    JudgeCalibrationExample,
+    JudgeTemplateInfo,
+    ProjectCreate,
+    ProjectInfo,
+    RunSummary,
+    ScoreItem,
+    SpanRecord,
+    StateVerifierSpec,
+    TrialRecord,
 )
 
 
@@ -89,6 +57,28 @@ class EvalRepository(
     def __init__(self, db: Database, cipher: SecretCipher | None = None) -> None:
         self.db = db
         self.cipher = cipher or SecretCipher("")
+
+    # ------------------------- Persistent Runtime Settings -------------------------
+    def get_setting(self, key: str) -> dict[str, Any] | None:
+        with self.db.session() as s:
+            row = s.get(EvalSettingRow, key)
+            if row is None:
+                return None
+            return self.cipher.decrypt_config(dict(row.value or {}))
+
+    def set_setting(self, key: str, value: dict[str, Any]) -> dict[str, Any]:
+        encrypted = self.cipher.encrypt_config(dict(value or {}))
+        now = _utc_now()
+        with self.db.session() as s:
+            row = s.get(EvalSettingRow, key)
+            if row is None:
+                row = EvalSettingRow(key=key, value=encrypted, updated_at=now)
+                s.add(row)
+            else:
+                row.value = encrypted
+                row.updated_at = now
+            s.commit()
+        return dict(value or {})
 
     # ------------------------- Projects -------------------------
     def ensure_default_project(self) -> None:
@@ -140,7 +130,7 @@ class EvalRepository(
             s.commit()
             return True
 
-    # ------------------------- Agents -------------------------
+    # ------------------------- Agents (Batch-Optimized) -------------------------
     def list_agents(self, *, project_id: str | None = None) -> list[AgentTarget]:
         with self.db.session() as s:
             stmt = select(AgentTargetRow).order_by(AgentTargetRow.created_at.asc())
@@ -148,6 +138,57 @@ class EvalRepository(
                 stmt = stmt.where(AgentTargetRow.project_id == project_id)
             rows = s.scalars(stmt).all()
             return [self._to_agent(r) for r in rows]
+
+    def list_agents_bundle(self, *, project_id: str | None = None) -> list[tuple[AgentTarget, list[dict[str, Any]], list[EvalRunInfo]]]:
+        """Batch-fetch agents, their bound datasets, and recent 6 runs without N+1 queries."""
+        with self.db.session() as s:
+            stmt = select(AgentTargetRow).order_by(AgentTargetRow.created_at.asc())
+            if project_id:
+                stmt = stmt.where(AgentTargetRow.project_id == project_id)
+            agent_rows = s.scalars(stmt).all()
+            if not agent_rows:
+                return []
+
+            agent_ids = [a.id for a in agent_rows]
+            # 1. Batch fetch dataset bindings + dataset metadata + case counts
+            binding_rows = s.execute(
+                select(DatasetBindingRow.agent_id, DatasetRow.id, DatasetRow.name, DatasetRow.origin)
+                .join(DatasetRow, DatasetBindingRow.dataset_id == DatasetRow.id)
+                .where(DatasetBindingRow.agent_id.in_(agent_ids))
+            ).all()
+            ds_ids = list({r[1] for r in binding_rows})
+            case_counts: dict[str, int] = {}
+            if ds_ids:
+                cnts = s.execute(
+                    select(EvalCaseRow.dataset_id, func.count(EvalCaseRow.id))
+                    .where(EvalCaseRow.dataset_id.in_(ds_ids))
+                    .group_by(EvalCaseRow.dataset_id)
+                ).all()
+                case_counts = {str(d): int(c) for d, c in cnts}
+
+            bound_map: dict[str, list[dict[str, Any]]] = {}
+            for aid, ds_id, ds_name, ds_origin in binding_rows:
+                bound_map.setdefault(aid, []).append(
+                    {"id": ds_id, "name": ds_name, "case_count": case_counts.get(ds_id, 0), "origin": ds_origin}
+                )
+
+            # 2. Batch fetch recent runs for all agents in one query
+            run_rows = s.scalars(
+                select(EvalRunRow)
+                .where(EvalRunRow.agent_id.in_(agent_ids))
+                .order_by(EvalRunRow.created_at.desc(), EvalRunRow.seq.desc())
+                .limit(max(60, len(agent_ids) * 8))
+            ).all()
+            runs_by_agent: dict[str, list[EvalRunInfo]] = {}
+            for rr in run_rows:
+                bucket = runs_by_agent.setdefault(rr.agent_id, [])
+                if len(bucket) < 6:
+                    bucket.append(self._to_run(rr, []))
+
+            return [
+                (self._to_agent(a), bound_map.get(a.id, []), runs_by_agent.get(a.id, []))
+                for a in agent_rows
+            ]
 
     def get_agent(self, agent_id: str) -> AgentTarget | None:
         with self.db.session() as s:
@@ -221,7 +262,6 @@ class EvalRepository(
             if payload.config is not None:
                 merged = self.cipher.decrypt_config(dict(row.config or {}))
                 incoming = dict(payload.config)
-                # Preserve existing secret fields when caller leaves them blank during edit
                 for secret_key in ("api_key", "login_password"):
                     if secret_key in incoming and not str(incoming[secret_key] or "").strip():
                         if incoming.get("auth_type") == "none":
@@ -257,11 +297,11 @@ class EvalRepository(
             s.commit()
             return True
 
-
     # ------------------------- Row Mappers -------------------------
     def _to_agent(self, r: AgentTargetRow) -> AgentTarget:
         return AgentTarget(
             id=r.id,
+            project_id=r.project_id or "default",
             name=r.name,
             short_name=r.short_name,
             avatar=r.avatar,
@@ -275,6 +315,8 @@ class EvalRepository(
 
     @staticmethod
     def _to_case(c: EvalCaseRow) -> EvalCase:
+        env = EnvironmentSpec(**c.environment) if isinstance(c.environment, dict) else None
+        verifiers = [StateVerifierSpec(**v) for v in (c.outcome_verifiers or []) if isinstance(v, dict)]
         return EvalCase(
             id=c.id.split(":", 1)[-1],
             dataset_id=c.dataset_id,
@@ -286,7 +328,11 @@ class EvalRepository(
             expected_summary=c.expected_summary,
             gate_label=c.gate_label,
             hard_gate=bool(c.hard_gate),
+            status=c.status or "active",
             assertions=dict(c.assertions or {}),
+            tools=list(c.tools or []),
+            environment=env,
+            outcome_verifiers=verifiers,
             metadata=dict(c.extra_metadata or {}),
         )
 
@@ -309,6 +355,7 @@ class EvalRepository(
             prompt_tokens=int(r.prompt_tokens or 0),
             completion_tokens=int(r.completion_tokens or 0),
             total_tokens=int(r.total_tokens),
+            total_run_tokens=int(r.total_run_tokens or r.total_tokens),
             estimated_cost_usd=float(r.estimated_cost_usd or 0.0),
             failure_category=r.failure_category,
             diagnosis=r.diagnosis,
@@ -319,6 +366,8 @@ class EvalRepository(
             tool_calls=list(r.tool_calls or []),
             retrieved_chunks=list(r.retrieved_chunks or []),
             scores=[ScoreItem(**s) for s in (r.scores or [])],
+            outcome_checks=[ScoreItem(**oc) for oc in (r.outcome_checks or [])],
+            sandbox_audit=list(r.sandbox_audit or []),
             spans=[SpanRecord(**sp) for sp in (r.spans or [])],
             trials=[TrialRecord(**t) for t in (r.trials or [])],
         )
@@ -327,6 +376,7 @@ class EvalRepository(
     def _to_judge_template(r: JudgeTemplateRow) -> JudgeTemplateInfo:
         return JudgeTemplateInfo(
             id=r.id,
+            project_id=r.project_id or "default",
             name=r.name,
             description=r.description,
             score_type=r.score_type,
@@ -334,6 +384,9 @@ class EvalRepository(
             system_prompt=r.system_prompt,
             model=r.model,
             is_builtin=bool(r.is_builtin),
+            calibration_examples=[
+                JudgeCalibrationExample(**ex) for ex in (r.calibration_examples or []) if isinstance(ex, dict)
+            ],
             created_at=r.created_at,
             updated_at=r.updated_at,
         )
@@ -358,9 +411,11 @@ class EvalRepository(
     def _to_run(r: EvalRunRow, results: list[EvalResultRecord]) -> EvalRunInfo:
         return EvalRunInfo(
             id=r.id,
+            project_id=r.project_id or "default",
             seq=int(r.seq),
             agent_id=r.agent_id,
             dataset_ids=list(r.dataset_ids or []),
+            dataset_snapshots=dict(r.dataset_snapshots or {}),
             status=r.status,
             progress=float(r.progress),
             current_step=r.current_step,

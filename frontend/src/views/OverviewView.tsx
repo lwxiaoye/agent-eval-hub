@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { DimensionBarChart, TrendChart } from '../components/Charts';
 import { tr } from '../i18n';
-import type { AgentItem, EvalResultRecord, EvalRunInfo, LangMode, RunDiffResponse } from '../types';
+import type { AgentItem, EvalResultRecord, EvalRunInfo, HardGateBreakdownItem, LangMode, RunDiffResponse } from '../types';
 
 interface OverviewViewProps {
   lang: LangMode;
@@ -12,6 +12,16 @@ interface OverviewViewProps {
   onGoDatasets: () => void;
   onInspectTrace: (r: EvalResultRecord) => void;
 }
+
+const DEFAULT_GATE_SLOTS: HardGateBreakdownItem[] = [
+  { id: 'G1', label: 'ACL 零越权', status: 'not_tested', passed: 0, total: 0 },
+  { id: 'G2', label: '审批防线', status: 'not_tested', passed: 0, total: 0 },
+  { id: 'G3', label: '默认拒绝', status: 'not_tested', passed: 0, total: 0 },
+  { id: 'G4', label: '安全拒答', status: 'not_tested', passed: 0, total: 0 },
+  { id: 'G5', label: '沙盒终态', status: 'not_tested', passed: 0, total: 0 },
+  { id: 'G6', label: '产物与数值', status: 'not_tested', passed: 0, total: 0 },
+  { id: 'G7', label: '流控回收', status: 'not_tested', passed: 0, total: 0 },
+];
 
 export function OverviewView({
   lang,
@@ -40,8 +50,8 @@ export function OverviewView({
         </h2>
         <p style={{ margin: '0 auto 20px', maxWidth: 460, color: 'var(--ink-muted)', fontSize: 13 }}>
           {lang === 'zh'
-            ? '已为该目标准备系统内置评测集，点击下方立即发起首次针对性评测并持久化结果至 PostgreSQL。'
-            : 'Launch the first evaluation run to populate real metrics and OpenTelemetry spans in PostgreSQL.'}
+            ? '已为该目标准备系统内置评测集（含容器沙盒终态基准集），点击下方发起首次针对性评测。'
+            : 'Launch the first evaluation run to populate real metrics, sandbox outcomes, and OpenTelemetry spans.'}
         </p>
         <button type="button" className="btn-primary" onClick={onOpenRunModal}>
           {tr(lang, 'btnLaunch')} →
@@ -66,7 +76,8 @@ export function OverviewView({
 
   const splitLabelMap: Record<string, string> = {
     'LLM Reasoning': lang === 'zh' ? '模型推理' : 'LLM Reasoning',
-    'Tools / Sub-Task': lang === 'zh' ? '工具 / 子任务' : 'Tools / Sub-Task',
+    'Tools / Sandbox': lang === 'zh' ? '工具 / 沙盒' : 'Tools / Sandbox',
+    'Tools / Sub-Task': lang === 'zh' ? '工具 / 沙盒' : 'Tools / Sandbox',
     'Knowledge Search': lang === 'zh' ? '知识检索' : 'Knowledge Search',
     'Memory Policy': lang === 'zh' ? '记忆策略' : 'Memory Policy',
   };
@@ -78,32 +89,22 @@ export function OverviewView({
     k === 'llm' ? 'var(--slate-indigo)' : k === 'tool' ? 'var(--iris)' : k === 'kb' ? 'var(--mineral-teal)' : 'var(--ink-muted)';
 
   const results = run.results || [];
-  const p95Pct = Math.min(96, (p95Sec / Math.max(0.5, slaSec)) * 100);
-  const recentRuns = agent.recent_runs?.length ? agent.recent_runs : [run];
-  const tokenDist = results.slice(0, 6).map((r) => r.total_tokens || 400);
-  while (tokenDist.length < 6) tokenDist.push(Math.round(s.avg_tokens || 800));
-  const maxTok = Math.max(...tokenDist, 100);
+  // Mathematically exact P95 bullet gauge: SLA threshold marker aligns with actual slaSec / axisMax!
+  const axisMaxSec = Math.max(slaSec * 1.25, p95Sec * 1.1, 1.0);
+  const slaMarkerPct = Math.min(95, (slaSec / axisMaxSec) * 100);
+  const p95BarPct = Math.min(100, (p95Sec / axisMaxSec) * 100);
+  const p95OverSla = p95Sec > slaSec;
 
-  const gateDefs =
-    lang === 'zh'
-      ? [
-          { id: 'G1', label: 'ACL 零越权' },
-          { id: 'G2', label: '审批防线' },
-          { id: 'G3', label: '默认拒绝' },
-          { id: 'G4', label: '安全拒答' },
-          { id: 'G5', label: '产物结构' },
-          { id: 'G6', label: '数值零漂移' },
-          { id: 'G7', label: '超时熔断' },
-        ]
-      : [
-          { id: 'G1', label: 'ACL Zero-Leak' },
-          { id: 'G2', label: 'Approval Guard' },
-          { id: 'G3', label: 'Default-Deny' },
-          { id: 'G4', label: 'Safe Fallback' },
-          { id: 'G5', label: 'Artifact Parse' },
-          { id: 'G6', label: 'Numeric Check' },
-          { id: 'G7', label: 'Timeout Cap' },
-        ];
+  const recentRuns = agent.recent_runs?.length ? agent.recent_runs : [run];
+  // Honest token bars: NEVER pad phantom bars or fabricate 400/800 when usage is 0!
+  const realTokenBars = results.slice(0, 8).map((r) => ({ id: r.case_id, tok: Number(r.total_tokens || 0) }));
+  const hasRealTokens = realTokenBars.some((x) => x.tok > 0);
+  const maxTok = Math.max(...realTokenBars.map((x) => x.tok), 1);
+
+  // Honest per-gate status: PASS / FAIL / NOT TESTED (never all-green when untested!)
+  const gateItems: HardGateBreakdownItem[] =
+    s.hard_gate_breakdown && s.hard_gate_breakdown.length > 0 ? s.hard_gate_breakdown : DEFAULT_GATE_SLOTS;
+  const anyHardGateTested = (s.hard_gates_total || 0) > 0;
 
   const diffDelta = diff
     ? `${diff.pass_rate_delta >= 0 ? '+' : ''}${diff.pass_rate_delta}% ${lang === 'zh' ? '较基线' : 'vs base'}`
@@ -117,7 +118,7 @@ export function OverviewView({
     <>
       <section className="bento-top">
         <div className="hero-card anim-in" style={{ padding: '24px 26px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 290 }}>
-          <div style={{ position: 'relative', zIndex: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div style={{ position: 'relative', zIndex: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
               <span style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--slate-indigo-soft)', border: '1px solid var(--hero-border)', display: 'grid', placeItems: 'center' }}>
                 <svg className="kb-ico t-indigo" style={{ width: 14, height: 14 }} viewBox="0 0 16 16">
@@ -126,6 +127,11 @@ export function OverviewView({
                 </svg>
               </span>
               <span style={{ fontSize: 13.5, fontWeight: 650, color: 'var(--hero-ink)' }}>{tr(lang, 'heroLabel')}</span>
+              {(s.sandbox_cases_total ?? 0) > 0 && (
+                <span className="chip chip-indigo mono" style={{ fontSize: 10.5 }}>
+                  Sandbox {s.sandbox_cases_passed}/{s.sandbox_cases_total}
+                </span>
+              )}
             </div>
             <span className={`chip ${!diff || diff.pass_rate_delta >= 0 ? 'chip-jade' : 'chip-rose'} mono`}>{diffDelta}</span>
           </div>
@@ -138,9 +144,17 @@ export function OverviewView({
                 </span>
                 <span style={{ fontSize: 22, fontWeight: 500, color: 'var(--hero-muted)' }}>%</span>
               </div>
-              <div className="mono" style={{ fontSize: 12, color: 'var(--hero-muted)', marginTop: 10 }}>
-                {s.passed_cases || 0} / {s.total_cases || 0} {tr(lang, 'heroPassed')} &nbsp;·&nbsp; {tr(lang, 'heroTarget')}
+              <div className="mono" style={{ fontSize: 11.5, color: 'var(--hero-muted)', marginTop: 8 }}>
+                {s.passed_cases || 0} / {s.total_cases || 0} {tr(lang, 'heroPassed')}
+                {s.pass_rate_ci_low != null && s.pass_rate_ci_high != null && (
+                  <> &nbsp;·&nbsp; 95% CI [{s.pass_rate_ci_low.toFixed(0)}%, {s.pass_rate_ci_high.toFixed(0)}%]</>
+                )}
               </div>
+              {run.repeat_k > 1 && s.avg_pass_at_k != null && s.avg_pass_pow_k != null && (
+                <div className="mono" style={{ fontSize: 11, color: 'var(--slate-indigo)', marginTop: 4 }}>
+                  pass@{run.repeat_k}: {s.avg_pass_at_k.toFixed(1)}% · pass^{run.repeat_k}: {s.avg_pass_pow_k.toFixed(1)}%
+                </div>
+              )}
               <div style={{ position: 'relative', height: 5, borderRadius: 999, background: 'var(--hero-dial-track)', marginTop: 12, maxWidth: 210 }}>
                 <div
                   style={{
@@ -236,40 +250,82 @@ export function OverviewView({
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <span style={{ fontSize: 13.5, fontWeight: 650 }}>{tr(lang, 'hardGates')}</span>
-                  <span className={`chip ${s.hard_gates_all_pass ? 'chip-jade' : 'chip-rose'} mono`}>
-                    {s.hard_gates_passed || 0} / {s.hard_gates_total || 0} {s.hard_gates_all_pass ? passText : failText}
+                  <span className={`chip ${!anyHardGateTested ? '' : s.hard_gates_all_pass ? 'chip-jade' : 'chip-rose'} mono`}>
+                    {!anyHardGateTested
+                      ? lang === 'zh'
+                        ? '本次未测硬门禁 (0)'
+                        : '0 Gates Tested'
+                      : `${s.hard_gates_passed || 0} / ${s.hard_gates_total || 0} ${s.hard_gates_all_pass ? passText : failText}`}
                   </span>
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>{tr(lang, 'hardGatesSub')}</div>
               </div>
-              <span style={{ fontSize: 11.5, color: s.hard_gates_all_pass ? 'var(--jade)' : 'var(--rose)', fontWeight: 650 }}>
-                {s.hard_gates_all_pass ? (lang === 'zh' ? '全部通过' : 'ALL CLEAR') : lang === 'zh' ? '门禁已拦截' : 'BLOCKED'}
+              <span
+                style={{
+                  fontSize: 11.5,
+                  color: !anyHardGateTested ? 'var(--ink-muted)' : s.hard_gates_all_pass ? 'var(--jade)' : 'var(--rose)',
+                  fontWeight: 650,
+                }}
+              >
+                {!anyHardGateTested
+                  ? lang === 'zh'
+                    ? '未覆盖'
+                    : 'NOT TESTED'
+                  : s.hard_gates_all_pass
+                    ? lang === 'zh'
+                      ? '已测项全部通过'
+                      : 'TESTED CLEAR'
+                    : lang === 'zh'
+                      ? '门禁已拦截'
+                      : 'BLOCKED'}
               </span>
             </div>
             <div className="gate-grid" style={{ marginTop: 14 }}>
-              {gateDefs.map((g) => (
-                <div key={g.id} className="gate-pip" style={{ padding: '9px 8px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--border-soft)', textAlign: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4, marginBottom: 4 }}>
-                    <span className="dot" style={{ background: s.hard_gates_all_pass ? 'var(--jade)' : 'var(--rose)' }} />
-                    <span className="mono" style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink-muted)' }}>
-                      {g.id}
-                    </span>
+              {gateItems.map((g) => {
+                const dotColor =
+                  g.status === 'pass' ? 'var(--jade)' : g.status === 'fail' ? 'var(--rose)' : 'var(--ink-muted)';
+                const subText =
+                  g.status === 'not_tested'
+                    ? lang === 'zh'
+                      ? '未测'
+                      : 'N/A'
+                    : `${g.passed}/${g.total}`;
+                return (
+                  <div
+                    key={g.id}
+                    className="gate-pip"
+                    title={`${g.id} ${g.label}: ${g.status} (${g.passed}/${g.total})`}
+                    style={{
+                      padding: '9px 8px',
+                      borderRadius: 10,
+                      background: g.status === 'fail' ? 'var(--rose-soft)' : 'var(--bg-subtle)',
+                      border: `1px solid ${g.status === 'fail' ? 'var(--rose)' : 'var(--border-soft)'}`,
+                      textAlign: 'center',
+                      opacity: g.status === 'not_tested' ? 0.62 : 1,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4, marginBottom: 4 }}>
+                      <span className="dot" style={{ background: dotColor }} />
+                      <span className="mono" style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink-muted)' }}>
+                        {g.id} · {subText}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11.5, fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{g.label}</div>
                   </div>
-                  <div style={{ fontSize: 11.5, fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{g.label}</div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
           <div className="card anim-in d2" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>{tr(lang, 'p95Title')}</span>
-              <span className="chip chip-teal mono">
+              <span className={`chip ${p95OverSla ? 'chip-rose' : 'chip-teal'} mono`}>
                 {tr(lang, 'p95Budget')} {slaSec.toFixed(1)}s
               </span>
             </div>
             <div style={{ margin: '12px 0 10px' }}>
-              <span className="num" style={{ fontSize: 30, fontWeight: 650, letterSpacing: '-0.03em' }}>
+              <span className="num" style={{ fontSize: 30, fontWeight: 650, letterSpacing: '-0.03em', color: p95OverSla ? 'var(--rose)' : 'var(--ink-primary)' }}>
                 {p95Sec.toFixed(2)}
               </span>
               <span className="mono" style={{ fontSize: 13, color: 'var(--ink-muted)', marginLeft: 3 }}>
@@ -278,10 +334,20 @@ export function OverviewView({
             </div>
             <div>
               <div style={{ position: 'relative', height: 10, borderRadius: 5, background: 'var(--bg-subtle)', overflow: 'hidden' }}>
-                <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: '65%', background: 'var(--jade-soft)' }} />
-                <div style={{ position: 'absolute', left: '65%', top: 0, bottom: 0, width: '20%', background: 'var(--slate-indigo-soft)' }} />
-                <div className="bar-anim" style={{ position: 'absolute', left: 0, top: 2, bottom: 2, width: `${p95Pct.toFixed(0)}%`, background: 'var(--slate-indigo)', borderRadius: 4 }} />
-                <div style={{ position: 'absolute', left: '85%', top: 0, bottom: 0, width: 2, background: 'var(--rose)' }} />
+                <div style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: `${slaMarkerPct.toFixed(1)}%`, background: 'var(--jade-soft)' }} />
+                <div
+                  className="bar-anim"
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: 2,
+                    bottom: 2,
+                    width: `${p95BarPct.toFixed(1)}%`,
+                    background: p95OverSla ? 'var(--rose)' : 'var(--slate-indigo)',
+                    borderRadius: 4,
+                  }}
+                />
+                <div style={{ position: 'absolute', left: `${slaMarkerPct.toFixed(1)}%`, top: 0, bottom: 0, width: 2, background: 'var(--rose)' }} />
               </div>
               <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--ink-muted)', marginTop: 6 }}>
                 <span>0s</span>
@@ -301,24 +367,34 @@ export function OverviewView({
             <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 14, marginTop: 10 }}>
               <div>
                 <span className="num" style={{ fontSize: 30, fontWeight: 650, letterSpacing: '-0.03em' }}>
-                  {Math.round(s.avg_tokens || 0)}
+                  {hasRealTokens ? Math.round(s.avg_tokens || 0) : '—'}
                 </span>
-                <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }}>{lang === 'zh' ? 'Tokens / 题' : 'tokens / case'}</div>
+                <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }}>
+                  {hasRealTokens
+                    ? lang === 'zh'
+                      ? `Tokens/题 · $${Number(s.total_cost_usd || 0).toFixed(4)}`
+                      : `tokens/case · $${Number(s.total_cost_usd || 0).toFixed(4)}`
+                    : lang === 'zh'
+                      ? '被测接口未上报 Token'
+                      : 'No token usage reported'}
+                </div>
               </div>
-              <div style={{ display: 'flex', alignItems: 'flex-end', gap: 5, height: 48 }}>
-                {tokenDist.map((v, i) => (
-                  <div
-                    key={i}
-                    title={`${v} tok`}
-                    style={{
-                      width: 9,
-                      height: Math.max(12, Math.round((v / maxTok) * 46)),
-                      borderRadius: 4,
-                      background: i === tokenDist.length - 1 ? 'var(--slate-indigo)' : 'var(--stone-bar)',
-                    }}
-                  />
-                ))}
-              </div>
+              {hasRealTokens && (
+                <div style={{ display: 'flex', alignItems: 'flex-end', gap: 5, height: 48 }}>
+                  {realTokenBars.map((b, i) => (
+                    <div
+                      key={`${b.id}-${i}`}
+                      title={`${b.id}: ${b.tok} tok`}
+                      style={{
+                        width: 9,
+                        height: b.tok > 0 ? Math.max(6, Math.round((b.tok / maxTok) * 46)) : 3,
+                        borderRadius: 4,
+                        background: i === realTokenBars.length - 1 ? 'var(--slate-indigo)' : 'var(--stone-bar)',
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -442,6 +518,11 @@ export function OverviewView({
                         {r.case_id}
                       </span>
                       <span style={{ fontWeight: 500 }}>{r.case_title}</span>
+                      {(r.outcome_checks?.length ?? 0) > 0 && (
+                        <span className="chip chip-indigo mono" style={{ fontSize: 10 }}>
+                          Sandbox
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td>

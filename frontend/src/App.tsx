@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { evalApi, setApiProjectId } from './api';
+import { evalApi, getAuthToken, setApiProjectId, setOnAuthRequired } from './api';
 import { AgentModal } from './components/AgentModal';
+import { AuthGateModal } from './components/AuthGateModal';
 import { ImportModal } from './components/ImportModal';
 import { RunModal } from './components/RunModal';
 import { Sidebar } from './components/Sidebar';
@@ -20,6 +21,7 @@ import type {
   RunDiffResponse,
   ThemeMode,
   ToastKind,
+  UserRole,
   ViewKey,
 } from './types';
 import { AgentsView } from './views/AgentsView';
@@ -34,6 +36,9 @@ export default function App() {
   const [lang, setLang] = useState<LangMode>('zh');
   const [view, setView] = useState<ViewKey>('overview');
   const [dbDialect, setDbDialect] = useState('postgresql');
+  const [authRequired, setAuthRequired] = useState(false);
+  const [userRole, setUserRole] = useState<UserRole>('admin');
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('default');
   const [agents, setAgents] = useState<AgentItem[]>([]);
@@ -57,8 +62,31 @@ export default function App() {
     error: null,
   });
 
-  // Live run progress
-  const [liveRun, setLiveRun] = useState<{ title: string; step: string; progress: number } | null>(null);
+  // Live run progress + leak-proof stream handles
+  const [liveRun, setLiveRun] = useState<{ id: string; title: string; step: string; progress: number } | null>(null);
+  const [cancellingRun, setCancellingRun] = useState(false);
+  const esRef = useRef<EventSource | null>(null);
+  const pollRef = useRef<number | null>(null);
+
+  const stopLiveStream = useCallback(() => {
+    if (esRef.current) {
+      esRef.current.close();
+      esRef.current = null;
+    }
+    if (pollRef.current !== null) {
+      window.clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => stopLiveStream();
+  }, [stopLiveStream]);
+
+  useEffect(() => {
+    setOnAuthRequired(() => setAuthModalOpen(true));
+    return () => setOnAuthRequired(null);
+  }, []);
 
   // Toast
   const [toast, setToast] = useState<{ message: string | null; kind: ToastKind }>({ message: null, kind: 'info' });
@@ -106,8 +134,9 @@ export default function App() {
   const refreshAll = useCallback(
     async (preferAgentId?: string) => {
       try {
-        const [h, projRes, ag, ds, runsRes, judgesRes] = await Promise.all([
+        const [h, meRes, projRes, ag, ds, runsRes, judgesRes] = await Promise.all([
           evalApi.health(),
+          evalApi.authMe().catch(() => ({ auth_required: false, role: 'admin' as UserRole })),
           evalApi.listProjects().catch(() => ({ items: [] as ProjectInfo[] })),
           evalApi.listAgents(),
           evalApi.listDatasets(),
@@ -115,6 +144,8 @@ export default function App() {
           evalApi.listJudges(),
         ]);
         setDbDialect(h.database_dialect || 'postgresql');
+        setAuthRequired(Boolean(meRes.auth_required));
+        setUserRole(meRes.role || 'admin');
         setProjects(projRes.items);
         setAgents(ag.items);
         setDatasets(ds.items);
@@ -146,6 +177,7 @@ export default function App() {
     setImportModalTab(null);
     setInspectSuite(null);
     setInspectTrace(null);
+    setAuthModalOpen(false);
     setAgentModalState({ open: false, agent: null, error: null });
     setMobileOpen(false);
   }, []);
@@ -207,6 +239,8 @@ export default function App() {
   ) => {
     setRunModalOpen(false);
     setActiveAgentId(agentId);
+    stopLiveStream();
+    setCancellingRun(false);
     try {
       const created = await evalApi.launchRun({
         agent_id: agentId,
@@ -217,9 +251,11 @@ export default function App() {
         label: options?.label,
         system_prompt_override: options?.systemPromptOverride,
       });
-      setLiveRun({ title: `${created.label} (${created.id})`, step: created.current_step || '正在执行...', progress: 5 });
+      setLiveRun({ id: created.id, title: `${created.label} (${created.id})`, step: created.current_step || '正在执行...', progress: 5 });
 
       const finishRun = (cur: { seq: number; status: string; summary: { pass_rate: number; hard_gates_all_pass: boolean } }) => {
+        stopLiveStream();
+        setCancellingRun(false);
         window.setTimeout(async () => {
           setLiveRun(null);
           await refreshAll(agentId);
@@ -235,31 +271,42 @@ export default function App() {
       };
 
       const startLightweightPoll = () => {
-        const timer = window.setInterval(async () => {
+        stopLiveStream();
+        pollRef.current = window.setInterval(async () => {
           try {
             const cur = await evalApi.getRunStatus(created.id);
-            setLiveRun({ title: `${cur.label} (${cur.id})`, step: cur.current_step || cur.status, progress: cur.progress || 0 });
+            setLiveRun({ id: cur.id, title: `${cur.label} (${cur.id})`, step: cur.current_step || cur.status, progress: cur.progress || 0 });
             if (['completed', 'failed', 'cancelled'].includes(cur.status)) {
-              window.clearInterval(timer);
               finishRun(cur);
             }
           } catch {
-            window.clearInterval(timer);
+            stopLiveStream();
             setLiveRun(null);
           }
-        }, 500);
+        }, 600);
       };
 
       if (typeof EventSource !== 'undefined') {
-        const es = new EventSource(`/api/runs/${encodeURIComponent(created.id)}/events`);
+        let sseUrl = `/api/runs/${encodeURIComponent(created.id)}/events`;
+        if (authRequired || getAuthToken()) {
+          try {
+            const ticketRes = await evalApi.createSseTicket();
+            sseUrl += `?ticket=${encodeURIComponent(ticketRes.ticket)}`;
+          } catch {
+            // Fall back to polling if ticket creation fails
+            startLightweightPoll();
+            return;
+          }
+        }
+        const es = new EventSource(sseUrl);
+        esRef.current = es;
         let settled = false;
         es.onmessage = (ev) => {
           try {
             const cur = JSON.parse(ev.data);
-            setLiveRun({ title: `${cur.label} (${cur.id})`, step: cur.current_step || cur.status, progress: cur.progress || 0 });
+            setLiveRun({ id: cur.id, title: `${cur.label} (${cur.id})`, step: cur.current_step || cur.status, progress: cur.progress || 0 });
             if (['completed', 'failed', 'cancelled'].includes(cur.status)) {
               settled = true;
-              es.close();
               finishRun(cur);
             }
           } catch {
@@ -267,12 +314,52 @@ export default function App() {
           }
         };
         es.onerror = () => {
-          es.close();
+          if (esRef.current === es) {
+            es.close();
+            esRef.current = null;
+          }
           if (!settled) startLightweightPoll();
         };
       } else {
         startLightweightPoll();
       }
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleCancelLiveRun = async () => {
+    if (!liveRun || cancellingRun) return;
+    setCancellingRun(true);
+    try {
+      await evalApi.cancelRun(liveRun.id);
+      showToast(lang === 'zh' ? '已发送中止信号，等待当前用例退出...' : 'Cancellation requested...', 'info');
+    } catch (e) {
+      setCancellingRun(false);
+      showToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleCloneDataset = async (ds: DatasetInfo) => {
+    try {
+      const cloned = await evalApi.cloneDataset(ds.id, {
+        new_name: `${ds.name} (Copy)`,
+        bind_agent_ids: activeAgent ? [activeAgent.id] : [],
+      });
+      await refreshAll(activeAgent?.id);
+      setInspectSuite(cloned);
+      showToast(lang === 'zh' ? `已克隆评测集「${cloned.name}」` : `Cloned "${cloned.name}"`, 'success');
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleDeleteDataset = async (ds: DatasetInfo) => {
+    try {
+      await evalApi.deleteDataset(ds.id);
+      if (inspectSuite?.id === ds.id) setInspectSuite(null);
+      await refreshAll(activeAgent?.id);
+      showToast(lang === 'zh' ? `已删除自定义评测集「${ds.name}」` : `Deleted "${ds.name}"`, 'info');
     } catch (e) {
       showToast((e as Error).message, 'error');
     }
@@ -320,7 +407,7 @@ export default function App() {
     }
   };
 
-  const anyOverlayOpen = Boolean(runModalOpen || importModalTab || inspectSuite || inspectTrace || agentModalState.open || mobileOpen);
+  const anyOverlayOpen = Boolean(runModalOpen || importModalTab || inspectSuite || inspectTrace || authModalOpen || agentModalState.open || mobileOpen);
 
   return (
     <div className="shell">
@@ -355,6 +442,9 @@ export default function App() {
           view={view}
           activeAgent={activeAgent}
           activeRun={activeRun}
+          authRequired={authRequired}
+          userRole={userRole}
+          onOpenAuth={() => setAuthModalOpen(true)}
           onToggleMobile={() => setMobileOpen((v) => !v)}
           onSetTheme={setTheme}
           onSetLang={setLang}
@@ -370,13 +460,22 @@ export default function App() {
                 <strong>{liveRun.title}</strong>
                 <span style={{ color: 'var(--ink-muted)' }}>{liveRun.step}</span>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12, width: 260, maxWidth: '100%' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, width: 340, maxWidth: '100%' }}>
                 <div style={{ flex: 1, height: 5, background: 'var(--bg-subtle)', borderRadius: 999, overflow: 'hidden' }}>
                   <div style={{ height: '100%', width: `${liveRun.progress}%`, background: 'var(--slate-indigo)', borderRadius: 999, transition: 'width 220ms ease' }} />
                 </div>
                 <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-secondary)', width: 38, textAlign: 'right' }}>
                   {Math.round(liveRun.progress)}%
                 </span>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ fontSize: 11.5, padding: '3px 9px', color: 'var(--rose)', borderColor: 'var(--rose-soft)' }}
+                  disabled={cancellingRun}
+                  onClick={() => void handleCancelLiveRun()}
+                >
+                  {cancellingRun ? (lang === 'zh' ? '中止中...' : 'Stopping...') : lang === 'zh' ? '中止评测' : 'Cancel'}
+                </button>
               </div>
             </div>
           </div>
@@ -403,6 +502,8 @@ export default function App() {
               onInspectSuite={(ds) => setInspectSuite(ds)}
               onBindSuite={(id) => void handleBindDataset(id)}
               onRunSuite={(dsId) => activeAgent && void handleExecuteRun(activeAgent.id, [dsId], 1, 'rules')}
+              onCloneSuite={(ds) => void handleCloneDataset(ds)}
+              onDeleteSuite={(ds) => void handleDeleteDataset(ds)}
             />
           )}
           {view === 'compare' && (
@@ -546,11 +647,25 @@ export default function App() {
           onClose={() => setInspectSuite(null)}
           onBind={(id) => void handleBindDataset(id)}
           onRun={(dsId) => activeAgent && void handleExecuteRun(activeAgent.id, [dsId], 1, 'rules')}
+          onClone={(ds) => void handleCloneDataset(ds)}
+          onDeleteDataset={(ds) => void handleDeleteDataset(ds)}
           onUpdated={(updatedDs) => {
             setInspectSuite(updatedDs);
             setDatasets((prev) => prev.map((d) => (d.id === updatedDs.id ? updatedDs : d)));
           }}
           onToast={showToast}
+        />
+      )}
+
+      {authModalOpen && (
+        <AuthGateModal
+          lang={lang}
+          onAuthenticated={(role) => {
+            setUserRole(role);
+            void refreshAll(activeAgent?.id);
+            showToast(lang === 'zh' ? `已切换为 ${role.toUpperCase()} 权限` : `Authenticated as ${role}`, 'success');
+          }}
+          onClose={() => setAuthModalOpen(false)}
         />
       )}
 

@@ -7,10 +7,12 @@ import type {
   DatasetInfo,
   DatasetSnapshotSummary,
   DiagnoseResponse,
+  EnvironmentSpec,
   EvalRunInfo,
   EvalScheduleInfo,
   HealthResponse,
   IngestedTraceInfo,
+  JudgeCalibrationExample,
   JudgeScoreType,
   JudgeTemplateInfo,
   LlmSettingsInfo,
@@ -25,12 +27,33 @@ import type {
   ProtocolType,
   RunDiffResponse,
   RunStatusResponse,
+  StateVerifierSpec,
+  UserRole,
 } from './types';
 
+const TOKEN_STORAGE_KEY = 'eval_hub_bearer_token';
 let _activeProjectId = '';
+let _authToken = typeof window !== 'undefined' ? window.localStorage.getItem(TOKEN_STORAGE_KEY) || '' : '';
+let _onAuthRequired: (() => void) | null = null;
 
 export function setApiProjectId(projectId: string) {
   _activeProjectId = projectId || '';
+}
+
+export function getAuthToken(): string {
+  return _authToken;
+}
+
+export function setAuthToken(token: string) {
+  _authToken = token.trim();
+  if (typeof window !== 'undefined') {
+    if (_authToken) window.localStorage.setItem(TOKEN_STORAGE_KEY, _authToken);
+    else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  }
+}
+
+export function setOnAuthRequired(handler: (() => void) | null) {
+  _onAuthRequired = handler;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -38,10 +61,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (_activeProjectId && _activeProjectId !== 'default') {
     extraHeaders['X-Project-Id'] = _activeProjectId;
   }
+  if (_authToken) {
+    extraHeaders['Authorization'] = `Bearer ${_authToken}`;
+  }
   const resp = await fetch(path, {
     headers: { 'Content-Type': 'application/json', ...extraHeaders, ...(init?.headers || {}) },
     ...init,
   });
+  if (resp.status === 401 || resp.status === 403) {
+    if (_onAuthRequired) _onAuthRequired();
+  }
   if (!resp.ok) {
     let msg = `${resp.status} ${resp.statusText}`;
     try {
@@ -57,6 +86,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const evalApi = {
   health: () => request<HealthResponse>('/api/health'),
+  authMe: () => request<{ auth_required: boolean; role: UserRole }>('/api/auth/me'),
+  createSseTicket: () => request<{ ticket: string; expires_in: number }>('/api/auth/sse-ticket', { method: 'POST' }),
+
   listAgents: () => request<{ items: AgentItem[] }>('/api/agents'),
   createAgent: (payload: {
     name: string;
@@ -80,7 +112,11 @@ export const evalApi = {
   deleteAgent: (id: string) => request<{ deleted: boolean }>(`/api/agents/${id}`, { method: 'DELETE' }),
   testAgent: (id: string) => request<AgentTestResponse>(`/api/agents/${id}/test`, { method: 'POST' }),
 
-  listDatasets: () => request<{ items: DatasetInfo[] }>('/api/datasets'),
+  listDatasets: (includeCases = true) => request<{ items: DatasetInfo[] }>(`/api/datasets?include_cases=${includeCases}`),
+  getDataset: (id: string) => request<DatasetInfo>(`/api/datasets/${id}`),
+  deleteDataset: (id: string) => request<{ deleted: boolean }>(`/api/datasets/${id}`, { method: 'DELETE' }),
+  cloneDataset: (id: string, payload: { new_name?: string; bind_agent_ids?: string[] }) =>
+    request<DatasetInfo>(`/api/datasets/${id}/clone`, { method: 'POST', body: JSON.stringify(payload) }),
   importRawDataset: (payload: {
     name: string;
     content: string;
@@ -92,7 +128,7 @@ export const evalApi = {
       method: 'POST',
       body: JSON.stringify({ agent_id: agentId, bound }),
     }),
-  generateCases: (payload: { agent_id: string; focus: string; count: number; source_text?: string }) =>
+  generateCases: (payload: { agent_id: string; focus: string; count: number; source_text?: string; save_as_draft?: boolean }) =>
     request<DatasetInfo>('/api/eval-agent/generate-cases', { method: 'POST', body: JSON.stringify(payload) }),
   getLlmSettings: () => request<LlmSettingsInfo>('/api/settings/llm'),
   updateLlmSettings: (payload: { api_base?: string; api_key?: string; model?: string }) =>
@@ -112,6 +148,7 @@ export const evalApi = {
     label?: string;
     system_prompt_override?: string;
   }) => request<EvalRunInfo>('/api/runs', { method: 'POST', body: JSON.stringify(payload) }),
+  cancelRun: (runId: string) => request<{ cancelled: boolean; run_id: string }>(`/api/runs/${runId}/cancel`, { method: 'POST' }),
   getRun: (runId: string) => request<EvalRunInfo>(`/api/runs/${runId}`),
   getRunStatus: (runId: string) => request<RunStatusResponse>(`/api/runs/${runId}/status`),
   getRunDiff: (runId: string, baselineId?: string) => {
@@ -143,6 +180,8 @@ export const evalApi = {
       model?: string;
     },
   ) => request<JudgeTemplateInfo>(`/api/judges/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  calibrateJudge: (id: string, example: JudgeCalibrationExample) =>
+    request<JudgeTemplateInfo>(`/api/judges/${id}/calibrate`, { method: 'POST', body: JSON.stringify(example) }),
   deleteJudge: (id: string) => request<{ deleted: boolean }>(`/api/judges/${id}`, { method: 'DELETE' }),
 
   getAnnotationQueue: (params?: { runId?: string; agentId?: string; status?: 'all' | 'unreviewed' | 'reviewed' | 'disagreed' }) => {
@@ -158,7 +197,17 @@ export const evalApi = {
   ) => request<AnnotationInfo>(`/api/results/${resultId}/annotate`, { method: 'POST', body: JSON.stringify(payload) }),
   promoteResultToDataset: (
     resultId: string,
-    payload: { dataset_id?: string | null; new_dataset_name?: string; expected_summary?: string; expected_anchors?: string[]; hard_gate?: boolean },
+    payload: {
+      dataset_id?: string | null;
+      new_dataset_name?: string;
+      expected_summary?: string;
+      expected_anchors?: string[];
+      forbidden_terms?: string[];
+      expect_refusal?: boolean;
+      assertions?: Record<string, unknown>;
+      outcome_verifiers?: StateVerifierSpec[];
+      hard_gate?: boolean;
+    },
   ) => request<DatasetInfo>(`/api/results/${resultId}/promote-to-dataset`, { method: 'POST', body: JSON.stringify(payload) }),
 
   listIngestedTraces: (limit = 50) =>
@@ -166,12 +215,33 @@ export const evalApi = {
 
   addDatasetCase: (
     datasetId: string,
-    payload: { id?: string; title?: string; dimension?: string; actor?: string; prompt: string; expected_summary?: string; hard_gate?: boolean; assertions?: Record<string, unknown> },
+    payload: {
+      id?: string;
+      title?: string;
+      dimension?: string;
+      actor?: string;
+      prompt: string;
+      expected_summary?: string;
+      hard_gate?: boolean;
+      status?: 'active' | 'draft';
+      assertions?: Record<string, unknown>;
+      environment?: EnvironmentSpec | null;
+      outcome_verifiers?: StateVerifierSpec[];
+    },
   ) => request<DatasetInfo>(`/api/datasets/${datasetId}/cases`, { method: 'POST', body: JSON.stringify(payload) }),
   updateDatasetCase: (
     datasetId: string,
     caseId: string,
-    payload: { title?: string; prompt?: string; expected_summary?: string; hard_gate?: boolean },
+    payload: {
+      title?: string;
+      prompt?: string;
+      expected_summary?: string;
+      hard_gate?: boolean;
+      status?: 'active' | 'draft';
+      assertions?: Record<string, unknown>;
+      environment?: EnvironmentSpec | null;
+      outcome_verifiers?: StateVerifierSpec[];
+    },
   ) => request<DatasetInfo>(`/api/datasets/${datasetId}/cases/${encodeURIComponent(caseId)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteDatasetCase: (datasetId: string, caseId: string) =>
     request<DatasetInfo>(`/api/datasets/${datasetId}/cases/${encodeURIComponent(caseId)}`, { method: 'DELETE' }),

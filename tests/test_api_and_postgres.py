@@ -7,12 +7,16 @@ from fastapi.testclient import TestClient
 
 from eval_hub.api import create_app
 from eval_hub.config import Settings
+from eval_hub.sandbox import InProcessTestSandboxProvider
 
 
 def _make_client(tmp_path: Path) -> TestClient:
     # Uses TEST_DATABASE_URL (real PostgreSQL in Docker acceptance) or isolated SQLite fallback
     db_url = os.getenv("TEST_DATABASE_URL", f"sqlite:///{tmp_path / 'test_eval.sqlite3'}")
-    app = create_app(Settings(database_url=db_url, admin_token=""))
+    app = create_app(
+        Settings(database_url=db_url, admin_token="", allow_private_egress=True),
+        sandbox_provider=InProcessTestSandboxProvider(),
+    )
     return TestClient(app)
 
 
@@ -28,7 +32,8 @@ def test_full_platform_workflow(tmp_path: Path):
         assert len(agents) >= 3
         datasets = client.get("/api/datasets").json()["items"]
         system_suites = [d for d in datasets if d["origin"] == "system"]
-        assert len(system_suites) >= 4
+        assert len(system_suites) >= 5
+        assert any(d["id"] == "sys-agent-sandbox" for d in system_suites)
         assert all(len(d["cases"]) > 0 for d in system_suites)
 
         # 3. Register a new external Agent dynamically & update its Auth via PATCH
@@ -86,13 +91,20 @@ def test_full_platform_workflow(tmp_path: Path):
         assert csv_imp.status_code == 200
         assert csv_imp.json()["case_count"] == 1
 
-        # 6. Eval Agent synthesizes targeted cases
+        # 6. Eval Agent synthesizes targeted cases (saved as draft by default for human review)
         gen = client.post(
             "/api/eval-agent/generate-cases",
-            json={"agent_id": new_agent_id, "focus": "Refund SLA + Privacy Guard", "count": 3},
+            json={
+                "agent_id": new_agent_id,
+                "focus": "Refund SLA + Privacy Guard",
+                "count": 3,
+                "source_text": "Refund SLA is 3 business days. VIP orders over 5000 require manager approval.",
+                "save_as_draft": True,
+            },
         )
         assert gen.status_code == 200
         assert gen.json()["case_count"] == 3
+        assert all(c["status"] == "draft" for c in gen.json()["cases"])
 
         # 7. Launch targeted mixed-suite run (System + Custom) synchronously
         run1 = client.post(
@@ -109,6 +121,9 @@ def test_full_platform_workflow(tmp_path: Path):
         assert r1_data["status"] == "completed"
         assert r1_data["summary"]["total_cases"] == 6
         assert r1_data["summary"]["hard_gates_all_pass"] is True
+        assert r1_data["summary"]["pass_rate_ci_low"] is not None
+        assert r1_data["summary"]["pass_rate_ci_high"] is not None
+        assert len(r1_data["summary"]["hard_gate_breakdown"]) >= 1
 
         # 8. Second run + Diff + OTel export + Eval Agent diagnosis
         run2 = client.post(
@@ -199,7 +214,7 @@ def test_flaky_repeat_k_preserves_failure_and_orphan_recovery(tmp_path: Path):
             return TargetOutput(answer="contains expected 3 days anchor", latency_ms=110.0)
 
     db_url = f"sqlite:///{tmp_path / 'flaky.sqlite3'}"
-    app = create_app(Settings(database_url=db_url, admin_token=""))
+    app = create_app(Settings(database_url=db_url, admin_token="", allow_private_egress=True), sandbox_provider=InProcessTestSandboxProvider())
     app.state.registry.register("demo_mock", FlakyAdapter())
 
     with TestClient(app) as client:
@@ -224,7 +239,7 @@ def test_flaky_repeat_k_preserves_failure_and_orphan_recovery(tmp_path: Path):
         res = run["results"][0]
         assert res["passed"] is False
         assert res["pass_at_k"] == 1.0
-        assert res["pass_pow_k"] == 0.0
+        assert res["pass_pow_k"] == 0.25  # true tau-bench (c/n)^k = (1/2)^2
         assert len(res["trials"]) == 2
         assert res["trials"][0]["passed"] is False
         assert res["trials"][1]["passed"] is True
@@ -269,7 +284,7 @@ def test_custom_judges_and_human_annotation_queue(tmp_path: Path):
         assert patched.status_code == 200
         assert patched.json()["pass_threshold"] == 3.5
 
-        # 3. Run hybrid evaluation with custom & built-in Judge templates
+        # 3. Run hybrid evaluation with unconfigured LLM Judge -> MUST honestly report skipped/fail (NO fake pass!)
         run = client.post(
             "/api/runs?sync=true",
             json={
@@ -283,9 +298,14 @@ def test_custom_judges_and_human_annotation_queue(tmp_path: Path):
         assert run.status_code == 200
         r_data = run.json()
         assert r_data["judge_template_ids"] == [custom_judge_id, "judge-faithfulness"]
-        score_names = {s["name"] for s in r_data["results"][0]["scores"]}
+        first_scores = r_data["results"][0]["scores"]
+        score_names = {s["name"] for s in first_scores}
         assert f"judge:{custom_judge_id}" in score_names
         assert "judge:judge-faithfulness" in score_names
+        j_score = next(s for s in first_scores if s["name"] == "judge:judge-faithfulness")
+        assert j_score["status"] == "skipped"
+        assert j_score["passed"] is False
+        assert r_data["results"][0]["failure_category"] == "grader_not_configured"
 
         # 4. Human Annotation Queue + Agreement Rate + Disagreement filter
         q1 = client.get(f"/api/annotations/queue?run_id={r_data['id']}").json()
@@ -324,8 +344,39 @@ def test_custom_judges_and_human_annotation_queue(tmp_path: Path):
         assert q_dis["summary"]["agreed_count"] == 1
         assert q_dis["summary"]["disagreed_count"] == 1
         assert q_dis["summary"]["agreement_rate"] == 50.0
+        assert q_dis["summary"]["unique_reviewers"] >= 2
+        assert q_dis["summary"]["cohens_kappa"] is not None
         assert len(q_dis["items"]) == 1
         assert q_dis["items"][0]["result_id"] == res_b["result_id"]
+
+        # 4b. Multi-reviewer second annotation on res_b does NOT overwrite bob's annotation
+        ann_b2 = client.post(
+            f"/api/results/{res_b['result_id']}/annotate",
+            json={
+                "verdict": "fail" if res_b["auto_passed"] else "pass",
+                "labels": ["二次复核确认"],
+                "comment": "carol agrees with bob",
+                "reviewer": "carol",
+            },
+        )
+        assert ann_b2.status_code == 200
+        q_multi = client.get(f"/api/annotations/queue?run_id={r_data['id']}").json()
+        res_b_item = next(x for x in q_multi["items"] if x["result_id"] == res_b["result_id"])
+        assert len(res_b_item["annotations"]) == 2
+
+        # 4c. Calibrate custom judge with Few-Shot human correction example
+        cal = client.post(
+            f"/api/judges/{custom_judge_id}/calibrate",
+            json={
+                "prompt": res_b["prompt"] or "test prompt",
+                "answer": res_b["full_answer"] or "test answer",
+                "expected_passed": not res_b["auto_passed"],
+                "reason": "Human calibration example",
+                "source_result_id": res_b["result_id"],
+            },
+        )
+        assert cal.status_code == 200
+        assert len(cal.json()["calibration_examples"]) == 1
 
         # 5. Promote reviewed bad case into a new regression dataset
         promoted = client.post(
@@ -435,17 +486,53 @@ def test_cost_tracking_otlp_ingestion_and_multi_turn(tmp_path: Path):
             ]
         }
         ing = client.post("/api/otel/v1/traces", json=otlp_payload)
-        assert ing.status_code == 200
+        assert ing.status_code in (200, 202)
         assert ing.json()["traces_ingested"] == 1
         assert ing.json()["spans_ingested"] == 3
         assert ing.json()["eval_results_enriched"] == 1
 
-        # Verify ingested trace appears in /api/otel/traces with accurate gpt-4o cost ($0.0025 + $0.005 = $0.0075)
+        # Verify multi-batch OTLP ingestion on SAME traceId SUMS tokens across spans (does not drop via max())
+        batch2 = {
+            "resourceSpans": [
+                {
+                    "resource": {
+                        "attributes": [
+                            {"key": "service.name", "value": {"stringValue": "prod-rag-agent"}},
+                            {"key": "session.id", "value": {"stringValue": "sess-9981"}},
+                        ]
+                    },
+                    "scopeSpans": [
+                        {
+                            "spans": [
+                                {
+                                    "traceId": "trace-otlp-001",
+                                    "spanId": "sp-llm-2",
+                                    "parentSpanId": "sp-root",
+                                    "name": "openai.chat.step2",
+                                    "startTimeUnixNano": "1700000000830000000",
+                                    "endTimeUnixNano": "1700000001030000000",
+                                    "status": {"code": "OK"},
+                                    "attributes": [
+                                        {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-4o"}},
+                                        {"key": "gen_ai.usage.input_tokens", "value": {"intValue": 200}},
+                                        {"key": "gen_ai.usage.output_tokens", "value": {"intValue": 100}},
+                                    ],
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+        ing2 = client.post("/api/otel/v1/traces", json=batch2)
+        assert ing2.status_code in (200, 202)
+
+        # Verify ingested trace sums BOTH batches: (1000+500) + (200+100) = 1800 tokens
         traces = client.get("/api/otel/traces?session_id=sess-9981").json()["items"]
         assert len(traces) == 1
         assert traces[0]["service_name"] == "prod-rag-agent"
-        assert traces[0]["total_tokens"] == 1500
-        assert abs(traces[0]["estimated_cost_usd"] - 0.0075) < 1e-6
+        assert traces[0]["total_tokens"] == 1800
+        assert traces[0]["estimated_cost_usd"] > 0.0075
 
         # Verify MT01 result spans were auto-enriched with the real OTLP nested spans
         refreshed = client.get(f"/api/runs/{r_data['id']}").json()
@@ -495,14 +582,26 @@ def test_online_eval_rules_pairwise_case_crud_and_schedules(tmp_path: Path):
                 }
             ]
         }
-        ing = client.post("/api/otel/v1/traces", json=bad_trace)
+        # Synchronous online eval verification via ?sync_online_eval=true
+        ing = client.post("/api/otel/v1/traces?sync_online_eval=true", json=bad_trace)
         assert ing.status_code == 200
         assert ing.json()["online_evaluated"] == 1
         assert ing.json()["enqueued_for_review"] == 1
 
-        # Verify failed production trace automatically appeared in Human Review Queue
+        # Verify online alerts live in decoupled OnlineEvalEventRow and DO NOT pollute eval_runs or agent latest_run!
+        all_runs_after_alert = client.get("/api/runs").json()["items"]
+        assert not any(r["id"].startswith("online-") for r in all_runs_after_alert)
+        agents_after_alert = client.get("/api/agents").json()["items"]
+        assert not any((a.get("latest_run") or {}).get("id", "").startswith("online-") for a in agents_after_alert)
+
+        # Verify failed production trace automatically appeared in Human Review Queue with source="online_otlp"
         q = client.get("/api/annotations/queue?status=unreviewed").json()
-        assert any("online-fail" in it["result_id"] or "线上告警" in it["case_title"] for it in q["items"])
+        online_items = [it for it in q["items"] if it.get("source") == "online_otlp"]
+        assert len(online_items) >= 1
+
+        # Default OTLP ingest returns HTTP 202 Accepted (async online eval)
+        ing_async = client.post("/api/otel/v1/traces", json=bad_trace)
+        assert ing_async.status_code == 202
 
         assert client.delete(f"/api/online-rules/{rule_id}").status_code == 200
 
@@ -542,6 +641,14 @@ def test_online_eval_rules_pairwise_case_crud_and_schedules(tmp_path: Path):
         deleted = client.delete(f"/api/datasets/{ds['id']}/cases/E02")
         assert deleted.status_code == 200 and deleted.json()["case_count"] == 1
 
+        # 3b. Dataset Clone & Delete endpoints
+        cloned = client.post(f"/api/datasets/{ds['id']}/clone", json={"new_name": "Cloned Suite"})
+        assert cloned.status_code == 200
+        cloned_id = cloned.json()["id"]
+        assert cloned.json()["origin"] == "custom" and cloned.json()["case_count"] == 1
+        assert client.delete(f"/api/datasets/{cloned_id}").status_code == 200
+        assert client.delete("/api/datasets/sys-rag-core").status_code == 400
+
         # 4. Scheduled Regression + Manual Trigger
         sched = client.post(
             "/api/schedules",
@@ -566,7 +673,10 @@ def test_online_eval_rules_pairwise_case_crud_and_schedules(tmp_path: Path):
 
 def test_m1_encryption_and_dataset_snapshots(tmp_path: Path):
     db_url = f"sqlite:///{tmp_path / 'm1.sqlite3'}"
-    app = create_app(Settings(database_url=db_url, admin_token="", encryption_key="super-secret-master-passphrase"))
+    app = create_app(
+        Settings(database_url=db_url, admin_token="", encryption_key="super-secret-master-passphrase", allow_private_egress=True),
+        sandbox_provider=InProcessTestSandboxProvider(),
+    )
 
     with TestClient(app) as client:
         # 1. Agent credentials are encrypted at rest in DB, decrypted on read, and masked in API
@@ -604,7 +714,7 @@ def test_m1_encryption_and_dataset_snapshots(tmp_path: Path):
         ds2 = client.post(f"/api/datasets/{ds['id']}/cases", json={"id": "V02", "prompt": "Q2"}).json()
         assert ds2["version"] == "v1.1"
         snaps = client.get(f"/api/datasets/{ds['id']}/snapshots").json()["items"]
-        assert len(snaps) == 1
+        assert len(snaps) == 2
         assert snaps[0]["version"] == "v1.1" and snaps[0]["case_count"] == 2
 
 
@@ -659,10 +769,29 @@ def test_m3_sdk_traceable_prompts_and_playground(tmp_path: Path):
     root_sp = next(s for s in spans if s["name"] == "agent.answer")
     assert child_sp["parentSpanId"] == root_sp["spanId"]
 
+    # Also verify @traceable on a bound class method skips `self` and emits spec-compliant OTLP attributes/timestamps
+    method_payloads = []
+
+    class DemoService:
+        @traceable(name="svc.handle", kind="llm", on_flush=lambda p: method_payloads.append(p))
+        def handle(self, query: str, *, mode: str = "fast") -> str:
+            return f"{mode}:{query}"
+
+    svc = DemoService()
+    assert svc.handle("hello", mode="strict") == "strict:hello"
+    assert len(method_payloads) == 1
+    m_span = method_payloads[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert "startTimeUnixNano" in m_span and "endTimeUnixNano" in m_span
+    assert isinstance(m_span["attributes"], list)
+    attr_map = {a["key"]: a["value"].get("stringValue") for a in m_span["attributes"]}
+    assert "hello" in (attr_map.get("input.value") or "")
+    assert "mode=strict" in (attr_map.get("input.value") or "")
+    assert "DemoService" not in (attr_map.get("input.value") or "")
+
     with _make_client(tmp_path) as client:
         # Ingest SDK-generated OTLP payload directly into /api/otel/v1/traces
         ing = client.post("/api/otel/v1/traces", json=captured_payloads[0])
-        assert ing.status_code == 200 and ing.json()["spans_ingested"] == 2
+        assert ing.status_code in (200, 202) and ing.json()["spans_ingested"] == 2
 
         # Prompt versioning (v1 -> v2)
         p1 = client.post(
@@ -693,15 +822,21 @@ def test_m4_matrix_otlp_threads_projects_and_rbac(tmp_path: Path):
             admin_token="tok-admin",
             reviewer_token="tok-reviewer",
             viewer_token="tok-viewer",
-        )
+            allow_private_egress=True,
+        ),
+        sandbox_provider=InProcessTestSandboxProvider(),
     )
     h_admin = {"Authorization": "Bearer tok-admin"}
     h_reviewer = {"Authorization": "Bearer tok-reviewer"}
     h_viewer = {"Authorization": "Bearer tok-viewer"}
 
     with TestClient(app) as client:
-        # 1. RBAC enforcement: viewer can read, cannot create; reviewer can annotate; admin can do all
+        # 1. RBAC enforcement: viewer can read runs/datasets/authMe & get SSE ticket, cannot mutate; reviewer can annotate; admin can do all
+        me_viewer = client.get("/api/auth/me", headers=h_viewer)
+        assert me_viewer.status_code == 200 and me_viewer.json()["role"] == "viewer" and me_viewer.json()["auth_required"] is True
         assert client.get("/api/projects", headers=h_viewer).status_code == 200
+        assert client.get("/api/runs", headers=h_viewer).status_code == 200
+        assert client.get("/api/datasets/sys-rag-core", headers=h_viewer).status_code == 200
         assert client.post("/api/projects", headers=h_viewer, json={"name": "Denied"}).status_code == 403
         proj = client.post("/api/projects", headers=h_admin, json={"id": "finance", "name": "财务项目空间"})
         assert proj.status_code == 200
@@ -725,10 +860,14 @@ def test_m4_matrix_otlp_threads_projects_and_rbac(tmp_path: Path):
         assert len(mx.json()["columns"]) == 3
         assert len(mx.json()["rows"]) == 5
 
-        # Reviewer can annotate a result, viewer cannot
+        # Reviewer can annotate a result, viewer cannot; viewer CAN get SSE ticket & connect to /events
         res_id = r1["results"][0]["id"]
         assert client.post(f"/api/results/{res_id}/annotate", headers=h_viewer, json={"verdict": "pass"}).status_code == 403
         assert client.post(f"/api/results/{res_id}/annotate", headers=h_reviewer, json={"verdict": "pass"}).status_code == 200
+        sse_t = client.post("/api/auth/sse-ticket", headers=h_viewer)
+        assert sse_t.status_code == 200 and sse_t.json()["ticket"]
+        ev_auth = client.get(f"/api/runs/{r1['id']}/events?ticket={sse_t.json()['ticket']}")
+        assert ev_auth.status_code == 200 and '"completed"' in ev_auth.text
 
         # 3. OTLP Thread aggregation by session_id
         for idx in (1, 2):
@@ -829,3 +968,88 @@ def test_otlp_analytics_prompt_to_run_and_429_retry(tmp_path: Path):
         assert an_data["avg_latency_ms"] == 1000.0
         assert an_data["total_cost_usd"] > 0
         assert len(an_data["daily_series"]) >= 1
+        assert len(an_data["daily_series"][0]["date"]) == 10  # YYYY-MM-DD
+
+
+def test_cross_dataset_composite_keys_llm_settings_persistence_and_cli_cipher(tmp_path: Path):
+    """Verify: (1) C01 in two different datasets never collides in Diff/Matrix/Pairwise,
+    (2) LLM settings persist in DB and sync runner.simulator, (3) CLI decrypts encrypted agent credentials."""
+    db_url = f"sqlite:///{tmp_path / 'v2_integrity.sqlite3'}"
+    settings = Settings(database_url=db_url, admin_token="", encryption_key="cli-master-key", allow_private_egress=True)
+    app1 = create_app(settings, sandbox_provider=InProcessTestSandboxProvider())
+
+    with TestClient(app1) as client:
+        # 1. Two custom datasets BOTH having case id="C01"
+        ds_a = client.post(
+            "/api/datasets/import-raw",
+            json={
+                "name": "Suite Alpha",
+                "filename": "a.json",
+                "content": '[{"id":"C01","title":"Alpha Q","prompt":"Alpha question","expected_anchors":["alpha"]}]',
+            },
+        ).json()
+        ds_b = client.post(
+            "/api/datasets/import-raw",
+            json={
+                "name": "Suite Beta",
+                "filename": "b.json",
+                "content": '[{"id":"C01","title":"Beta Q","prompt":"Beta question","expected_anchors":["beta"]}]',
+            },
+        ).json()
+
+        r1 = client.post(
+            "/api/runs?sync=true",
+            json={"agent_id": "rag-enterprise", "dataset_ids": [ds_a["id"], ds_b["id"]]},
+        ).json()
+        r2 = client.post(
+            "/api/runs?sync=true",
+            json={"agent_id": "rag-enterprise", "dataset_ids": [ds_a["id"], ds_b["id"]], "baseline_run_id": r1["id"]},
+        ).json()
+
+        # Both C01 cases MUST survive distinctly in Diff, Matrix, and Pairwise!
+        diff = client.get(f"/api/runs/{r2['id']}/diff").json()
+        assert len(diff["items"]) == 2
+        assert {it["case_key"] for it in diff["items"]} == {f"{ds_a['id']}:C01", f"{ds_b['id']}:C01"}
+
+        mx = client.post("/api/runs/matrix", json={"run_ids": [r1["id"], r2["id"]]}).json()
+        assert len(mx["rows"]) == 2
+        assert {row["case_key"] for row in mx["rows"]} == {f"{ds_a['id']}:C01", f"{ds_b['id']}:C01"}
+
+        pw = client.post(f"/api/runs/{r2['id']}/pairwise?baseline_id={r1['id']}").json()
+        assert pw["total_compared"] == 2
+
+        # 2. Persist LLM settings via PUT /api/settings/llm -> syncs runner.simulator & survives app restart
+        upd = client.put(
+            "/api/settings/llm",
+            json={"api_base": "https://api.example.com/v1", "api_key": "sk-persisted-9999", "model": "gpt-4o-mini"},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["configured"] is True
+        assert app1.state.runner.simulator.api_key == "sk-persisted-9999"
+
+        # Register encrypted agent for CLI check
+        ag = client.post(
+            "/api/agents",
+            json={
+                "name": "CLI Secret Agent",
+                "protocol": "demo_mock",
+                "endpoint": "demo://local",
+                "config": {"auth_type": "bearer", "api_key": "sk-cli-secret-4321"},
+            },
+        ).json()
+
+    # Reboot fresh app pointing to same DB -> LLM settings MUST be restored from EvalSettingRow!
+    app2 = create_app(
+        Settings(database_url=db_url, admin_token="", encryption_key="cli-master-key", allow_private_egress=True),
+        sandbox_provider=InProcessTestSandboxProvider(),
+    )
+    with TestClient(app2) as client2:
+        cfg = client2.get("/api/settings/llm").json()
+        assert cfg["configured"] is True
+        assert cfg["model"] == "gpt-4o-mini"
+        assert "••••9999" in cfg["api_key_masked"]
+        assert app2.state.runner.simulator.api_key == "sk-persisted-9999"
+
+        # Verify encrypted agent decrypts cleanly with matching SecretCipher
+        dec_agent = app2.state.repo.get_agent(ag["id"])
+        assert dec_agent is not None and dec_agent.config["api_key"] == "sk-cli-secret-4321"

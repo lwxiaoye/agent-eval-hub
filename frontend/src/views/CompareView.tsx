@@ -74,7 +74,9 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
     }
   };
 
-  const pairwiseMap = new Map((pairwise?.items || []).map((x) => [x.case_id, x]));
+  const pairwiseMap = new Map(
+    (pairwise?.items || []).map((x) => [x.case_key || `${x.dataset_id || ''}:${x.case_id}`, x]),
+  );
   const agentNameMap = new Map(agents.map((a) => [a.id, a.short_name]));
   const formatRunOption = (r: EvalRunInfo) => {
     const aName = agentNameMap.get(r.agent_id) || r.agent_id;
@@ -121,6 +123,14 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
                 <span className={`chip ${diff.regression_count > 0 ? 'chip-rose' : ''} mono`}>
                   {lang === 'zh' ? '回归' : 'Regressed'} {diff.regression_count}
                 </span>
+                {diff.mcnemar_p_value != null && (
+                  <span
+                    className={`chip ${diff.statistically_significant ? 'chip-indigo' : ''} mono`}
+                    title={lang === 'zh' ? '配对 McNemar 精确检验 p 值 (<0.05 具统计显著性)' : 'Exact McNemar p-value (<0.05 significant)'}
+                  >
+                    p={diff.mcnemar_p_value.toFixed(3)}{diff.statistically_significant ? ' ★' : ''}
+                  </span>
+                )}
                 {diff.total_cost_delta_usd != null && (
                   <span className="chip mono">
                     Cost Δ {diff.total_cost_delta_usd >= 0 ? '+' : '-'}${Math.abs(diff.total_cost_delta_usd).toFixed(4)}
@@ -213,6 +223,11 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
             </label>
           </div>
         )}
+        {mode === 'pair' && diff?.sample_size_warning && (
+          <div style={{ marginTop: 12, padding: '8px 12px', borderRadius: 10, background: 'var(--bg-subtle)', border: '1px solid var(--border-strong)', color: 'var(--ink-secondary)', fontSize: 12 }}>
+            ⚠ {diff.sample_size_warning}
+          </div>
+        )}
       </div>
 
       {pairwise && (
@@ -231,6 +246,16 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
               <span className="chip mono">
                 {lang === 'zh' ? '平局' : 'Ties'}: {pairwise.ties}
               </span>
+              {pairwise.p_value != null && (
+                <span className={`chip ${pairwise.statistically_significant ? 'chip-indigo' : ''} mono`}>
+                  p={pairwise.p_value.toFixed(3)}{pairwise.statistically_significant ? ' ★' : ''}
+                </span>
+              )}
+              {(pairwise.position_bias_count ?? 0) > 0 && (
+                <span className="chip mono" title={lang === 'zh' ? 'A/B 顺序互换后裁判结论不一致的样本已自动判平以消除位置偏见' : 'Position-swapped conflicts forced to Tie'}>
+                  {lang === 'zh' ? `位置偏见纠偏 ${pairwise.position_bias_count}` : `Debiased ${pairwise.position_bias_count}`}
+                </span>
+              )}
             </div>
           </div>
           <div style={{ display: 'flex', height: 8, borderRadius: 999, overflow: 'hidden', background: 'var(--bg-subtle)' }}>
@@ -271,11 +296,13 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
                 </tr>
               </thead>
               <tbody>
-                {matrixData.rows.map((row) => (
-                  <tr key={row.case_id}>
+                {matrixData.rows.map((row) => {
+                  const rowKey = row.case_key || `${row.dataset_id || ''}:${row.case_id}`;
+                  return (
+                  <tr key={rowKey}>
                     <td>
                       <span className="mono" style={{ color: 'var(--ink-muted)', marginRight: 8 }}>
-                        {row.case_id}
+                        {row.dataset_id ? `${row.dataset_id}:` : ''}{row.case_id}
                       </span>
                       <strong>{row.case_title}</strong>
                     </td>
@@ -299,7 +326,8 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
                       );
                     })}
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -327,19 +355,20 @@ export function CompareView({ lang, diff, runs, agents, onCompareRuns, onToast }
             </thead>
             <tbody>
               {diff.items.map((it) => {
+                const rowKey = it.case_key || `${it.dataset_id || ''}:${it.case_id}`;
                 const cls = it.delta === 'fixed' ? 'chip-jade' : it.delta === 'regression' || it.delta === 'still_fail' ? 'chip-rose' : '';
-                const isExpanded = expandedCaseId === it.case_id;
-                const pw = pairwiseMap.get(it.case_id);
+                const isExpanded = expandedCaseId === rowKey;
+                const pw = pairwiseMap.get(rowKey) || pairwiseMap.get(it.case_id);
                 return (
-                  <Fragment key={it.case_id}>
+                  <Fragment key={rowKey}>
                     <tr
                       style={{ cursor: 'pointer' }}
-                      onClick={() => setExpandedCaseId(isExpanded ? null : it.case_id)}
+                      onClick={() => setExpandedCaseId(isExpanded ? null : rowKey)}
                       title={lang === 'zh' ? '点击展开回答与诊断对比' : 'Click to inspect answer diff'}
                     >
                       <td>
                         <span className="mono" style={{ color: 'var(--ink-muted)', marginRight: 8 }}>
-                          {isExpanded ? '▾' : '▸'} {it.case_id}
+                          {isExpanded ? '▾' : '▸'} {it.dataset_id ? `${it.dataset_id}:` : ''}{it.case_id}
                         </span>
                         <strong>{it.case_title}</strong>
                       </td>

@@ -16,6 +16,27 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    networks:
+      - evalhub_net
+
+  # Dedicated isolated Docker-in-Docker daemon strictly for ephemeral per-trial Agent sandboxes
+  sandbox-dind:
+    image: docker:27-dind
+    container_name: agent-eval-hub-sandbox-dind
+    restart: unless-stopped
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+    command: ["--host=tcp://0.0.0.0:2375", "--mtu=1450"]
+    volumes:
+      - evalhub_dind_storage:/var/lib/docker
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - evalhub_net
 
   agent-eval-hub:
     build: .
@@ -24,14 +45,31 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      sandbox-dind:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-evalhub}:${POSTGRES_PASSWORD:-evalhub_secret}@postgres:5432/${POSTGRES_DB:-evalhub}
+      DOCKER_HOST: ${DOCKER_HOST:-tcp://sandbox-dind:2375}
+      EVAL_HUB_SANDBOX_IMAGE: ${EVAL_HUB_SANDBOX_IMAGE:-agent-eval-sandbox:latest}
+      EVAL_HUB_ENCRYPTION_KEY: ${EVAL_HUB_ENCRYPTION_KEY:-}
       EVAL_HUB_ADMIN_TOKEN: ${EVAL_HUB_ADMIN_TOKEN:-}
+      EVAL_HUB_REVIEWER_TOKEN: ${EVAL_HUB_REVIEWER_TOKEN:-}
+      EVAL_HUB_VIEWER_TOKEN: ${EVAL_HUB_VIEWER_TOKEN:-}
+      EVAL_HUB_CORS_ORIGINS: ${EVAL_HUB_CORS_ORIGINS:-*}
+      EVAL_HUB_ALLOWED_HOSTS: ${EVAL_HUB_ALLOWED_HOSTS:-host.docker.internal}
+      EVAL_HUB_ALLOW_PRIVATE_EGRESS: ${EVAL_HUB_ALLOW_PRIVATE_EGRESS:-false}
       JUDGE_API_BASE: ${JUDGE_API_BASE:-}
       JUDGE_API_KEY: ${JUDGE_API_KEY:-}
       JUDGE_MODEL: ${JUDGE_MODEL:-gpt-4o-mini}
     ports:
       - "${EVAL_HUB_PORT:-9999}:8090"
+    networks:
+      - evalhub_net
 
 volumes:
   evalhub_pgdata:
+  evalhub_dind_storage:
+
+networks:
+  evalhub_net:
+    driver: bridge

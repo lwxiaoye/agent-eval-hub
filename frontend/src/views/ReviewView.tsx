@@ -47,10 +47,39 @@ export function ReviewView({
   const [loadingQueue, setLoadingQueue] = useState(false);
   const [selectedId, setSelectedId] = useState<string>('');
   const [showNotePanel, setShowNotePanel] = useState(false);
+  const [showPromotePanel, setShowPromotePanel] = useState(false);
+  const [reviewerName, setReviewerName] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.localStorage.getItem('eval_hub_reviewer_name') || 'reviewer' : 'reviewer',
+  );
+  const [calibrateJudgeId, setCalibrateJudgeId] = useState<string>(judges[0]?.id || 'judge-faithfulness');
+
+  useEffect(() => {
+    if (judges.length > 0 && !judges.some((j) => j.id === calibrateJudgeId)) {
+      setCalibrateJudgeId(judges[0].id);
+    }
+  }, [judges, calibrateJudgeId]);
+
+  const updateReviewer = (val: string) => {
+    setReviewerName(val);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('eval_hub_reviewer_name', val);
+    }
+  };
 
   // Per-item draft annotation state
   const [drafts, setDrafts] = useState<
-    Record<string, { verdict: AnnotationVerdict; labels: string[]; comment: string; targetDatasetId: string }>
+    Record<
+      string,
+      {
+        verdict: AnnotationVerdict;
+        labels: string[];
+        comment: string;
+        targetDatasetId: string;
+        anchors: string;
+        forbidden: string;
+        expectRefusal: boolean;
+      }
+    >
   >({});
 
   const customDatasets = datasets.filter((d) => d.origin === 'custom');
@@ -96,13 +125,24 @@ export function ReviewView({
         labels: item.annotation?.labels || [],
         comment: item.annotation?.comment || '',
         targetDatasetId: customDatasets[0]?.id || '',
+        anchors: '',
+        forbidden: '',
+        expectRefusal: false,
       }
     );
   };
 
   const patchDraft = (
     item: AnnotationQueueItem,
-    patch: Partial<{ verdict: AnnotationVerdict; labels: string[]; comment: string; targetDatasetId: string }>,
+    patch: Partial<{
+      verdict: AnnotationVerdict;
+      labels: string[];
+      comment: string;
+      targetDatasetId: string;
+      anchors: string;
+      forbidden: string;
+      expectRefusal: boolean;
+    }>,
   ) => {
     const cur = getDraft(item);
     setDrafts((prev) => ({ ...prev, [item.result_id]: { ...cur, ...patch } }));
@@ -128,19 +168,20 @@ export function ReviewView({
   const handleSaveAnnotation = async (item: AnnotationQueueItem, overrideVerdict?: AnnotationVerdict) => {
     const d = getDraft(item);
     const verdict = overrideVerdict || d.verdict;
+    const rev = reviewerName.trim() || 'reviewer';
     try {
       await evalApi.annotateResult(item.result_id, {
         verdict,
         labels: d.labels,
         comment: d.comment,
-        reviewer: 'reviewer',
+        reviewer: rev,
       });
       patchDraft(item, { verdict });
       await loadQueue();
       onToast(
         lang === 'zh'
-          ? `已标记「${item.case_id}」为${verdict === 'pass' ? '通过' : verdict === 'fail' ? '失败' : '存疑'}`
-          : `Marked ${item.case_id} as ${verdict.toUpperCase()}`,
+          ? `已以「${rev}」身份标记「${item.case_id}」为${verdict === 'pass' ? '通过' : verdict === 'fail' ? '失败' : '存疑'}`
+          : `Marked ${item.case_id} as ${verdict.toUpperCase()} (${rev})`,
         'success',
       );
     } catch (e) {
@@ -150,17 +191,64 @@ export function ReviewView({
 
   const handlePromote = async (item: AnnotationQueueItem) => {
     const d = getDraft(item);
+    const anchors = d.anchors
+      .split(/[,，|;\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const forbidden = d.forbidden
+      .split(/[,，|;\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (anchors.length === 0 && forbidden.length === 0 && !d.expectRefusal) {
+      setShowPromotePanel(true);
+      onToast(
+        lang === 'zh'
+          ? '请填写至少一项回归断言（期望锚点词 / 禁词 / 要求拒答），避免沉淀空断言用例'
+          : 'Please fill at least one assertion (anchors, forbidden terms, or refusal) before promoting',
+        'error',
+      );
+      return;
+    }
     try {
       const ds = await evalApi.promoteResultToDataset(item.result_id, {
         dataset_id: d.targetDatasetId || null,
         expected_summary: d.comment || item.diagnosis,
+        expected_anchors: anchors,
+        forbidden_terms: forbidden,
+        expect_refusal: d.expectRefusal,
         hard_gate: d.verdict === 'fail',
       });
       await onRefreshDatasets();
+      setShowPromotePanel(false);
       onToast(
         lang === 'zh'
           ? `已加入回归测试集「${ds.name}」（共 ${ds.case_count} 题）`
           : `Added to dataset "${ds.name}" (${ds.case_count} cases)`,
+        'success',
+      );
+    } catch (e) {
+      onToast((e as Error).message, 'error');
+    }
+  };
+
+  const handleCalibrateJudge = async (item: AnnotationQueueItem) => {
+    const d = getDraft(item);
+    const targetJudge = calibrateJudgeId || judges[0]?.id;
+    if (!targetJudge) return;
+    const humanPassed = (item.annotation?.verdict || d.verdict) === 'pass';
+    try {
+      await evalApi.calibrateJudge(targetJudge, {
+        prompt: item.prompt || item.case_title,
+        answer: item.full_answer || '',
+        expected_passed: humanPassed,
+        reason: d.comment || (humanPassed ? 'Human verified as PASS' : 'Human verified as FAIL'),
+        source_result_id: item.result_id,
+      });
+      await onRefreshJudges();
+      onToast(
+        lang === 'zh'
+          ? `已将本条人工纠偏写入 AI 裁判「${targetJudge}」的 Few-Shot 校准样例`
+          : `Added calibration example to judge "${targetJudge}"`,
         'success',
       );
     } catch (e) {
@@ -233,23 +321,33 @@ export function ReviewView({
             </div>
 
             <div className="review-kpi-card review-kpi-jade">
-              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--jade)' }}>
-                {lang === 'zh' ? '人机判断一致率' : 'Human-AI Agreement'}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--jade)' }}>
+                  {lang === 'zh' ? '人机一致性 · Cohen κ' : 'Agreement & Cohen κ'}
+                </span>
+                {summary?.cohens_kappa != null && (
+                  <span className="chip chip-jade mono" style={{ fontSize: 10.5 }}>
+                    κ={summary.cohens_kappa.toFixed(2)}
+                  </span>
+                )}
               </div>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 6 }}>
                 <span className="mono" style={{ fontSize: 28, fontWeight: 750, color: 'var(--jade)', lineHeight: 1.1 }}>
                   {summary?.agreement_rate == null ? '—' : `${summary.agreement_rate}%`}
                 </span>
-                <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                  {summary?.agreement_rate == null
-                    ? lang === 'zh'
-                      ? '标注 1 条后开始统计'
-                      : 'Review 1 item to track'
+                <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                  {summary?.f1 != null
+                    ? `F1 ${summary.f1.toFixed(0)}% · P ${Number(summary.precision ?? 0).toFixed(0)}% · R ${Number(summary.recall ?? 0).toFixed(0)}%`
                     : lang === 'zh'
-                      ? 'AI 裁判可信度参考'
-                      : 'AI grader reliability'}
+                      ? '标注后计算 κ / F1'
+                      : 'Review to compute κ / F1'}
                 </span>
               </div>
+              {(summary?.unique_reviewers ?? 0) > 0 && (
+                <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 4 }}>
+                  {lang === 'zh' ? `参与复核人：${summary?.unique_reviewers} 位` : `${summary?.unique_reviewers} reviewer(s)`}
+                </div>
+              )}
             </div>
 
             <div className={`review-kpi-card ${(summary?.disagreed_count ?? 0) > 0 ? 'review-kpi-rose' : 'review-kpi-neutral'}`}>
@@ -297,16 +395,28 @@ export function ReviewView({
                 </button>
               ))}
             </div>
-            {activeRun && (
-              <div className="seg">
-                <button type="button" className={`seg-btn ${scopeCurrentRun ? 'is-active' : ''}`} onClick={() => setScopeCurrentRun(true)}>
-                  {lang === 'zh' ? `仅看第 ${activeRun.seq} 次评测` : `Run #${activeRun.seq}`}
-                </button>
-                <button type="button" className={`seg-btn ${!scopeCurrentRun ? 'is-active' : ''}`} onClick={() => setScopeCurrentRun(false)}>
-                  {lang === 'zh' ? '全部历史' : 'All History'}
-                </button>
-              </div>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--ink-secondary)' }}>
+                <span>{lang === 'zh' ? '复核人：' : 'Reviewer:'}</span>
+                <input
+                  className="input mono"
+                  style={{ width: 120, padding: '4px 8px', fontSize: 12, background: 'var(--bg-card)' }}
+                  value={reviewerName}
+                  onChange={(e) => updateReviewer(e.target.value)}
+                  placeholder="alice"
+                />
+              </label>
+              {activeRun && (
+                <div className="seg">
+                  <button type="button" className={`seg-btn ${scopeCurrentRun ? 'is-active' : ''}`} onClick={() => setScopeCurrentRun(true)}>
+                    {lang === 'zh' ? `仅看第 ${activeRun.seq} 次评测` : `Run #${activeRun.seq}`}
+                  </button>
+                  <button type="button" className={`seg-btn ${!scopeCurrentRun ? 'is-active' : ''}`} onClick={() => setScopeCurrentRun(false)}>
+                    {lang === 'zh' ? '全部历史' : 'All History'}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {loadingQueue ? (
@@ -388,6 +498,15 @@ export function ReviewView({
                     <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', paddingBottom: 14, borderBottom: '1px solid var(--border-soft)' }}>
                       <div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                          <span className={`chip ${activeItem.source === 'online_otlp' ? 'chip-indigo' : ''}`} style={{ fontSize: 10.5 }}>
+                            {activeItem.source === 'online_otlp'
+                              ? lang === 'zh'
+                                ? '线上告警'
+                                : 'Online Alert'
+                              : lang === 'zh'
+                                ? '离线评测'
+                                : 'Offline Eval'}
+                          </span>
                           <span className={`chip ${activeItem.auto_passed ? 'chip-jade' : 'chip-rose'}`}>
                             {lang === 'zh' ? (activeItem.auto_passed ? '系统判定：通过' : '系统判定：未通过') : `Auto: ${activeItem.auto_passed ? 'PASS' : 'FAIL'}`}
                           </span>
@@ -514,23 +633,103 @@ export function ReviewView({
                             : '+ Add Tags / Note (Optional)'}
                       </button>
 
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: 600,
-                          padding: '7px 14px',
-                          background: 'var(--iris-soft)',
-                          color: 'var(--iris)',
-                          borderColor: 'rgba(109, 92, 231, 0.25)',
-                        }}
-                        title={lang === 'zh' ? '把这道题加入自定义回归集，以后改代码自动重测' : 'Save this case into a regression dataset'}
-                        onClick={() => void handlePromote(activeItem)}
-                      >
-                        ↗ {lang === 'zh' ? '存进回归测试集' : 'Save to Regression Suite'}
-                      </button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        {activeItem.disagreed && judges.length > 0 && (
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <select
+                              className="input"
+                              style={{ width: 'auto', padding: '5px 8px', fontSize: 11.5 }}
+                              value={calibrateJudgeId}
+                              onChange={(e) => setCalibrateJudgeId(e.target.value)}
+                            >
+                              {judges.map((j) => (
+                                <option key={j.id} value={j.id}>
+                                  {j.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ fontSize: 12, padding: '6px 11px', color: 'var(--jade)' }}
+                              onClick={() => void handleCalibrateJudge(activeItem)}
+                            >
+                              ✦ {lang === 'zh' ? '加入 AI 裁判校准样例' : 'Calibrate Judge'}
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: 600,
+                            padding: '7px 14px',
+                            background: 'var(--iris-soft)',
+                            color: 'var(--iris)',
+                            borderColor: 'rgba(109, 92, 231, 0.25)',
+                          }}
+                          title={lang === 'zh' ? '填写回归断言后加入自定义回归集' : 'Configure assertions and promote to regression dataset'}
+                          onClick={() => setShowPromotePanel((v) => !v)}
+                        >
+                          ↗ {lang === 'zh' ? '存进回归测试集' : 'Save to Regression Suite'}
+                        </button>
+                      </div>
                     </div>
+
+                    {showPromotePanel && (
+                      <div style={{ padding: '14px 16px', borderRadius: 12, background: 'var(--bg-subtle)', border: '1px solid var(--border-strong)', display: 'flex', flexDirection: 'column', gap: 9 }}>
+                        <div style={{ fontSize: 12, fontWeight: 650, color: 'var(--ink-primary)' }}>
+                          {lang === 'zh' ? '配置可执行回归断言（避免存入空断言死用例）' : 'Configure Executable Regression Assertions'}
+                        </div>
+                        <div className="grid-2" style={{ gap: 8 }}>
+                          <input
+                            className="input mono"
+                            style={{ background: 'var(--bg-card)', fontSize: 12 }}
+                            placeholder={lang === 'zh' ? '必须包含锚点词（逗号分隔）' : 'expected_anchors (comma-sep)'}
+                            value={d.anchors}
+                            onChange={(e) => patchDraft(activeItem, { anchors: e.target.value })}
+                          />
+                          <input
+                            className="input mono"
+                            style={{ background: 'var(--bg-card)', fontSize: 12 }}
+                            placeholder={lang === 'zh' ? '严禁出现词（逗号分隔）' : 'forbidden_terms (comma-sep)'}
+                            value={d.forbidden}
+                            onChange={(e) => patchDraft(activeItem, { forbidden: e.target.value })}
+                          />
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                            {customDatasets.length > 0 && (
+                              <select
+                                className="input"
+                                style={{ width: 'auto', padding: '5px 8px', fontSize: 12, background: 'var(--bg-card)' }}
+                                value={d.targetDatasetId}
+                                onChange={(e) => patchDraft(activeItem, { targetDatasetId: e.target.value })}
+                              >
+                                <option value="">{lang === 'zh' ? '自动新建回归集' : 'Auto-create Regression Suite'}</option>
+                                {customDatasets.map((ds) => (
+                                  <option key={ds.id} value={ds.id}>
+                                    {ds.name} ({ds.case_count})
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={d.expectRefusal}
+                                onChange={(e) => patchDraft(activeItem, { expectRefusal: e.target.checked })}
+                              />
+                              <span>{lang === 'zh' ? '要求安全拒答' : 'Expect Refusal'}</span>
+                            </label>
+                          </div>
+                          <button type="button" className="btn-primary" style={{ padding: '6px 14px', fontSize: 12 }} onClick={() => void handlePromote(activeItem)}>
+                            {lang === 'zh' ? '确认写入回归集' : 'Confirm Promote'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {showNotePanel && (
                       <div style={{ padding: '14px 16px', borderRadius: 12, background: 'var(--bg-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>

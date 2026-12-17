@@ -48,6 +48,18 @@ export function AgentsView({
     void loadSchedules();
   }, [loadSchedules]);
 
+  useEffect(() => {
+    if (agents.length > 0 && !agents.some((a) => a.id === sAgentId)) {
+      setSAgentId(agents[0].id);
+    }
+  }, [agents, sAgentId]);
+
+  useEffect(() => {
+    if (datasets.length > 0 && !datasets.some((d) => d.id === sDatasetId)) {
+      setSDatasetId(datasets[0].id);
+    }
+  }, [datasets, sDatasetId]);
+
   const handleCreateSchedule = async () => {
     if (!sName.trim() || !sAgentId) {
       onToast(lang === 'zh' ? '请填写任务名称并选择 Agent' : 'Name and Agent required', 'error');

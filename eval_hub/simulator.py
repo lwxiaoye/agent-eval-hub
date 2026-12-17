@@ -3,19 +3,29 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-import httpx
-
 from .adapters import BaseTargetAdapter
+from .sandbox import SandboxHandle
 from .schemas import AgentTarget, EvalCase, SpanRecord, TargetOutput
+from .security import make_ssrf_safe_client
 
 
 class UserSimulator:
-    """Dynamic LLM-powered (with offline fallback) multi-turn user simulator for stress-testing Agents."""
+    """Dynamic LLM-powered (with offline fallback) multi-turn user simulator using single-turn invoke_turn (O(T) calls)."""
 
-    def __init__(self, api_base: str = "", api_key: str = "", model: str = "gpt-4o-mini") -> None:
+    def __init__(
+        self,
+        api_base: str = "",
+        api_key: str = "",
+        model: str = "gpt-4o-mini",
+        *,
+        allowed_hosts: tuple[str, ...] = (),
+        allow_private: bool = False,
+    ) -> None:
         self.api_base = api_base.rstrip("/")
         self.api_key = api_key
         self.model = model
+        self.allowed_hosts = allowed_hosts
+        self.allow_private = allow_private
 
     @property
     def llm_enabled(self) -> bool:
@@ -39,7 +49,11 @@ class UserSimulator:
                 f"{history}\n\nNext user message:"
             )
             try:
-                async with httpx.AsyncClient(timeout=18.0) as client:
+                async with make_ssrf_safe_client(
+                    timeout=18.0,
+                    allowed_hosts=self.allowed_hosts,
+                    allow_private=self.allow_private,
+                ) as client:
                     resp = await client.post(
                         f"{self.api_base}/chat/completions",
                         headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
@@ -56,7 +70,6 @@ class UserSimulator:
             except Exception:
                 pass
 
-        # Deterministic offline multi-turn follow-up progression
         if turn_idx == 2:
             return f"请进一步明确针对「{goal[:32]}」的具体限制条件与关键数值依据。"
         if turn_idx == 3:
@@ -69,10 +82,17 @@ class UserSimulator:
         target: AgentTarget,
         case: EvalCase,
         sim_cfg: dict[str, Any],
+        *,
+        sandbox: SandboxHandle | None = None,
     ) -> TargetOutput:
         persona = str(sim_cfg.get("persona") or "严谨的企业业务用户")
         goal = str(sim_cfg.get("goal") or case.title or case.prompt[:48])
         max_turns = max(2, min(6, int(sim_cfg.get("max_turns") or 3)))
+
+        session_id = f"sim-{case.id}-{uuid.uuid4().hex[:6]}"
+        sim_case = case.model_copy(
+            update={"metadata": {**(case.metadata or {}), "_eval_session_id": session_id}}
+        )
 
         transcript: list[dict[str, Any]] = []
         root_id = uuid.uuid4().hex[:8]
@@ -87,14 +107,14 @@ class UserSimulator:
 
         current_prompt = case.prompt
         for turn_idx in range(1, max_turns + 1):
-            turn_case = case.model_copy(
-                update={
-                    "prompt": current_prompt,
-                    "turns": [{"role": m["role"], "content": m["content"]} for m in transcript]
-                    + [{"role": "user", "content": current_prompt}],
-                }
+            # Invoke exactly ONE turn with accumulated transcript (O(T) calls, zero replay drift!)
+            out = await adapter.invoke_turn(
+                target,
+                history=list(transcript),
+                user_message=current_prompt,
+                case=sim_case,
+                sandbox=sandbox,
             )
-            out = await adapter.invoke(target, turn_case)
             last_out = out
             transcript.append({"role": "user", "content": current_prompt, "turn": turn_idx})
             transcript.append({"role": "assistant", "content": out.answer or (out.error or ""), "turn": turn_idx})
@@ -144,6 +164,7 @@ class UserSimulator:
             tool_calls=all_tools,
             approval_triggered=last_out.approval_triggered,
             denied=last_out.denied,
+            cancelled_cleanly=last_out.cancelled_cleanly,
             artifacts=last_out.artifacts,
             latency_ms=round(total_latency, 1),
             ttft_ms=last_out.ttft_ms,

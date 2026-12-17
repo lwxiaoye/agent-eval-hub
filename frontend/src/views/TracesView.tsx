@@ -42,6 +42,12 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onSave
   const [rJudgeId, setRJudgeId] = useState(judges[0]?.id || 'judge-faithfulness');
   const [rWebhook, setRWebhook] = useState('');
 
+  useEffect(() => {
+    if (judges.length > 0 && !judges.some((j) => j.id === rJudgeId)) {
+      setRJudgeId(judges[0].id);
+    }
+  }, [judges, rJudgeId]);
+
   const loadRules = useCallback(async () => {
     try {
       const res = await evalApi.listOnlineRules();
@@ -325,7 +331,7 @@ export function TracesView({ lang, run, diagnosis, judges, onRunDiagnose, onSave
                               )}
                             </div>
                           </div>
-                          <span className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>{d.date.slice(5)}</span>
+                          <span className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>{d.date.length >= 10 ? d.date.slice(5) : d.date}</span>
                         </div>
                       );
                     })}

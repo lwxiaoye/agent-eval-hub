@@ -29,6 +29,8 @@ export function TraceSheet({ lang, result, onClose }: TraceSheetProps) {
   const transcript = activeTrial ? activeTrial.transcript || [] : result.transcript || [];
   const toolCalls = activeTrial ? activeTrial.tool_calls : result.tool_calls || [];
   const chunks = activeTrial ? activeTrial.retrieved_chunks : result.retrieved_chunks || [];
+  const outcomeChecks = activeTrial ? activeTrial.outcome_checks || [] : result.outcome_checks || [];
+  const sandboxAudit = activeTrial ? activeTrial.sandbox_audit || [] : result.sandbox_audit || [];
   const latencyMs = activeTrial ? activeTrial.latency_ms : result.latency_ms;
   const steps = activeTrial ? activeTrial.steps : result.steps;
   const totalTokens = activeTrial ? activeTrial.total_tokens : result.total_tokens;
@@ -194,8 +196,19 @@ export function TraceSheet({ lang, result, onClose }: TraceSheetProps) {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                    <span className={`chip ${sc.passed ? 'chip-jade' : 'chip-rose'}`} style={{ fontSize: 10.5 }}>
-                      {sc.passed ? 'PASS' : 'FAIL'}
+                    <span
+                      className={`chip ${
+                        sc.status === 'skipped'
+                          ? ''
+                          : sc.status === 'error'
+                            ? 'chip-rose'
+                            : sc.passed
+                              ? 'chip-jade'
+                              : 'chip-rose'
+                      }`}
+                      style={{ fontSize: 10.5 }}
+                    >
+                      {sc.status === 'skipped' ? 'SKIPPED' : sc.status === 'error' ? 'ERROR' : sc.passed ? 'PASS' : 'FAIL'}
                     </span>
                     <span className="mono" style={{ fontWeight: 600 }}>
                       {sc.name}
@@ -208,6 +221,66 @@ export function TraceSheet({ lang, result, onClose }: TraceSheetProps) {
                   </div>
                   <span style={{ color: 'var(--ink-muted)', fontSize: 11.5, textAlign: 'right' }}>{sc.reason}</span>
                 </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {outcomeChecks.length > 0 && (
+          <div style={{ marginBottom: 16 }}>
+            <div style={{ fontSize: 12, fontWeight: 650, color: 'var(--ink-secondary)', marginBottom: 8 }}>
+              {lang === 'zh' ? `沙盒终端状态校验 (${outcomeChecks.length})` : `Sandbox Outcome Verifiers (${outcomeChecks.length})`}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {outcomeChecks.map((oc, idx) => (
+                <div
+                  key={`${oc.name}-${idx}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '7px 10px',
+                    borderRadius: 10,
+                    background: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-soft)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                    <span className={`chip ${oc.status === 'error' ? 'chip-rose' : oc.passed ? 'chip-jade' : 'chip-rose'}`} style={{ fontSize: 10.5 }}>
+                      {oc.status === 'error' ? 'ERROR' : oc.passed ? 'VERIFIED' : 'FAILED'}
+                    </span>
+                    <span className="mono" style={{ fontWeight: 600 }}>{oc.name}</span>
+                  </div>
+                  <span style={{ color: 'var(--ink-muted)', fontSize: 11.5, textAlign: 'right' }}>{oc.reason}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {sandboxAudit.length > 0 && (
+          <div style={{ marginBottom: 16 }}>
+            <div style={{ fontSize: 12, fontWeight: 650, color: 'var(--ink-secondary)', marginBottom: 6 }}>
+              {lang === 'zh' ? `容器沙盒审计日志 (${sandboxAudit.length})` : `Sandbox Audit Trail (${sandboxAudit.length})`}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 190, overflowY: 'auto' }}>
+              {sandboxAudit.map((entry, idx) => (
+                <pre
+                  key={idx}
+                  className="mono"
+                  style={{
+                    margin: 0,
+                    padding: '7px 10px',
+                    borderRadius: 10,
+                    background: 'var(--bg-subtle)',
+                    fontSize: 11,
+                    overflowX: 'auto',
+                  }}
+                >
+                  {JSON.stringify(entry)}
+                </pre>
               ))}
             </div>
           </div>
